@@ -27,6 +27,23 @@
 
 ## 협업과 검증
 
+Node.js 22에서 의존성을 설치하고 Expo 개발 서버를 실행합니다.
+
+```sh
+npm ci
+npm start
+```
+
+플랫폼별 실행 명령은 `npm run android`, `npm run ios`, `npm run web`입니다. iOS 시뮬레이터는 macOS에서 실행할 수 있습니다. 화면 소스는 `src/app/`에 있습니다.
+
+PR을 올리기 전에 CI와 같은 검사를 실행합니다.
+
+```sh
+npm run lint
+npx --no-install tsc --noEmit
+npx --no-install expo export --platform all
+```
+
 이 변경의 기준은 [공통 협업 규칙 개정본](https://github.com/MoDuTa/.github/blob/0f73a1af1716771f4b8ea62055ce777ae361db1b/CONTRIBUTING.md)입니다
 
 - 작업 브랜치 예시: `feat/rental`, `fix/12-return-status`. WBS 번호는 필수가 아닙니다
