@@ -1,20 +1,58 @@
 import '../global.css';
 
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
+import { useFonts } from 'expo-font';
+import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { useColorScheme } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
+import { useEffect } from 'react';
+import { Image, StyleSheet, View } from 'react-native';
+import { WorkerProvider } from '@/features/worker/session';
+import { font } from '@/features/worker/typography';
+import { color } from '@/features/worker/ui';
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
+void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
-SplashScreen.preventAutoHideAsync();
+export default function RootLayout() {
+  const [loaded, error] = useFonts({
+    [font.regular]: require('@/assets/fonts/Pretendard-Regular.otf'),
+    [font.semibold]: require('@/assets/fonts/Pretendard-SemiBold.otf'),
+    [font.bold]: require('@/assets/fonts/Pretendard-Bold.otf'),
+  });
 
-export default function TabLayout() {
-  const colorScheme = useColorScheme();
+  useEffect(() => {
+    if (loaded || error) void SplashScreen.hideAsync().catch(() => undefined);
+  }, [loaded, error]);
+
+  if (!loaded && !error) {
+    return (
+      <View style={styles.splash}>
+        <Image source={require('@/assets/worker/moduta-github.png')} style={styles.splashLogo} resizeMode="contain" />
+      </View>
+    );
+  }
+
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      <AppTabs />
-    </ThemeProvider>
+    <WorkerProvider>
+      <StatusBar style="dark" />
+      <Stack
+        screenOptions={{
+          headerStyle: { backgroundColor: color.bg },
+          headerTintColor: color.ink,
+          headerTitleStyle: { fontFamily: font.semibold },
+          headerShadowVisible: false,
+          contentStyle: { backgroundColor: color.bg },
+        }}>
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen
+          name="worker/[screen]"
+          options={{ title: '모두타 기사', headerBackButtonDisplayMode: 'minimal' }}
+        />
+      </Stack>
+    </WorkerProvider>
   );
 }
+
+const styles = StyleSheet.create({
+  splash: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#086454' },
+  splashLogo: { width: 144, height: 144, borderRadius: 32 },
+});
