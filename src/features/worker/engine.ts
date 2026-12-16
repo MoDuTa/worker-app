@@ -249,6 +249,7 @@ export type QrInferenceResult =
 export function inferQrAction({
   bike,
   locationType,
+  locationId,
   load,
   station,
   center,
@@ -308,6 +309,12 @@ export function inferQrAction({
       return {
         kind: 'blocked',
         reason: `최대 적재량(${MAX_TRUCK_CAPACITY}대)에 도달해 추가로 상차할 수 없습니다.`,
+      };
+    }
+    if (bike.locationType === 'center' && bike.locationId !== locationId) {
+      return {
+        kind: 'blocked',
+        reason: `${bike.id}는 다른 센터에 보관 중이어서 ${center.name}에서 상차할 수 없습니다.`,
       };
     }
     if (bike.rentalStatus !== 'undeployed' || bike.locationType !== 'center') {
@@ -552,27 +559,48 @@ export function buildServerRoutePlan({
         : centerStations.find((s) => s.id === protectedInProgress.targetId);
     if (loc) cursor = loc;
   } else if (protectedImminent) {
-    // 500m 이내 도착 임박 보호 — 권장 수량만 최신 반영하고 1순위 유지
+    // 500m 이내 도착 임박 보호 — 방문 ID·순서는 유지하되 현재 재고·고장 신고·적재 여유로 권장 수량 재계산
     const st = centerStations.find((s) => s.id === protectedImminent.targetId);
     if (st) {
+      const evalInfo = evaluateStation(st);
+      const rec = emptyQuantities();
+      const freeBefore = Math.max(0, MAX_TRUCK_CAPACITY - simNormal - simFault);
+
+      if (evalInfo.status === 'shortage' && simNormal > 0) {
+        const spaceAtStation = Math.max(0, st.capacity - st.normalBikes - st.faultBikes);
+        rec.normalDeploy = Math.min(simNormal, spaceAtStation, Math.max(2, evalInfo.shortageMin));
+      }
+
+      const freeAfterNormal = Math.max(0, MAX_TRUCK_CAPACITY - (simNormal - rec.normalDeploy) - simFault);
+      rec.faultPickup = Math.min(st.faultBikes, freeAfterNormal);
+
+      if (evalInfo.status === 'surplus') {
+        const freeForNormalPickup = Math.max(0, freeBefore - rec.faultPickup);
+        rec.normalPickup = Math.min(
+          st.normalBikes,
+          freeForNormalPickup,
+          Math.max(3, Math.min(10 - simNormal, Math.max(evalInfo.surplusMin, 8))),
+        );
+      }
+
       const { km, etaMinutes } = estimateMove(st);
       activeStops.push({
         ...protectedImminent,
         order: 1,
+        recommended: rec,
         etaMinutes,
         distanceKm: km,
         isImminentArrival: true,
+        urgent: evalInfo.critical || rec.faultPickup > 0 || st.normalBikes <= 3,
         linkedReports: collectLinkedReports(bikes, st.id),
       });
       usedIds.add(st.id);
-      simNormal = Math.max(
-        0,
-        Math.min(MAX_TRUCK_CAPACITY, simNormal + protectedImminent.recommended.normalPickup - protectedImminent.recommended.normalDeploy),
-      );
-      simFault = Math.max(
-        0,
-        Math.min(MAX_TRUCK_CAPACITY - simNormal, simFault + protectedImminent.recommended.faultPickup),
-      );
+
+      const remNormalPickup = Math.max(0, rec.normalPickup - protectedImminent.actual.normalPickup);
+      const remNormalDeploy = Math.max(0, rec.normalDeploy - protectedImminent.actual.normalDeploy);
+      const remFaultPickup = Math.max(0, rec.faultPickup - protectedImminent.actual.faultPickup);
+      simNormal = Math.max(0, Math.min(MAX_TRUCK_CAPACITY, simNormal + remNormalPickup - remNormalDeploy));
+      simFault = Math.max(0, Math.min(MAX_TRUCK_CAPACITY - simNormal, simFault + remFaultPickup));
       cursor = st;
     }
   }
@@ -607,18 +635,22 @@ export function buildServerRoutePlan({
     )
     .sort((a, b) => b.faultBikes - a.faultBikes);
 
-  // Step 1: Surplus pickup if truck has low normal bikes and space
-  const freeStart = MAX_TRUCK_CAPACITY - simNormal - simFault;
+  // Step 1: Surplus pickup (+ combined fault recovery within shared truck capacity)
+  const freeStart = Math.max(0, MAX_TRUCK_CAPACITY - simNormal - simFault);
   if (simNormal < 6 && freeStart >= 3 && surplusPool.length > 0 && activeStops.length < 3) {
     const st = surplusPool.shift()!;
     const evalInfo = evaluateStation(st);
+    const faultQty = Math.min(st.faultBikes, freeStart);
+    const freeForNormal = Math.max(0, freeStart - faultQty);
     const targetPickup = Math.min(
-      freeStart,
+      st.normalBikes,
+      freeForNormal,
       Math.max(3, Math.min(10 - simNormal, Math.max(evalInfo.surplusMin, 8))),
     );
-    if (targetPickup > 0) {
+    if (targetPickup > 0 || faultQty > 0) {
       const rec = emptyQuantities();
       rec.normalPickup = targetPickup;
+      rec.faultPickup = faultQty;
       const { km, etaMinutes } = estimateMove(st);
       activeStops.push({
         id: `stop-v${version}-${st.id}`,
@@ -632,12 +664,16 @@ export function buildServerRoutePlan({
         actual: emptyQuantities(),
         etaMinutes,
         distanceKm: km,
-        urgent: evalInfo.critical,
+        urgent: evalInfo.critical || faultQty > 0,
         linkedReports: collectLinkedReports(bikes, st.id),
-        reason: `정상 ${st.normalBikes}대 (적정 ${st.forecast.min}~${st.forecast.max}대) ${evalInfo.critical ? '완전 포화 ' : ''}과잉 회수`,
+        reason:
+          faultQty > 0
+            ? `정상 ${st.normalBikes}대 과잉 회수 및 고장·신고 ${st.faultBikes}대 동시 회수`
+            : `정상 ${st.normalBikes}대 (적정 ${st.forecast.min}~${st.forecast.max}대) ${evalInfo.critical ? '완전 포화 ' : ''}과잉 회수`,
       });
       usedIds.add(st.id);
       simNormal += targetPickup;
+      simFault += faultQty;
       cursor = st;
     }
   }
@@ -720,9 +756,10 @@ export function buildServerRoutePlan({
     cursor = st;
   }
 
-  // Step 4: Optional 소속 센터 하차 노드 (F-FOP-09: 고장 적재 1대 이상 시 여유/동선 고려 또는 기사 요청)
+  // Step 4: Optional 소속 센터 하차 노드 (활성 센터 방문만 중복 방지, 완료 이력은 새 복귀 요청을 차단하지 않음)
+  const hasActiveCenterStop = activeStops.some((s) => s.targetType === 'center');
   const shouldIncludeCenter =
-    !usedIds.has(center.id) &&
+    !hasActiveCenterStop &&
     (includeCenterReturn || simFault >= 3 || (simFault > 0 && activeStops.length < 4));
   if (shouldIncludeCenter) {
     const rec = emptyQuantities();
@@ -732,7 +769,7 @@ export function buildServerRoutePlan({
     }
     const { km, etaMinutes } = estimateMove(center);
     activeStops.push({
-      id: `stop-v${version}-${center.id}`,
+      id: `stop-v${version}-${center.id}-${terminalStops.length}`,
       order: activeStops.length + 1,
       targetType: 'center',
       targetId: center.id,

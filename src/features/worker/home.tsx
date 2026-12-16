@@ -19,6 +19,7 @@ function formatElapsed(ms: number) {
 export function HomeTabScreen() {
   const {
     state,
+    storageError,
     driver,
     center,
     unreadAlertsCount,
@@ -134,6 +135,13 @@ export function HomeTabScreen() {
             {latestUnread.title}
           </Copy>
         </TouchableOpacity>
+      ) : null}
+
+      {storageError ? (
+        <Surface style={styles.uncertainBanner}>
+          <Chip tone="red">로컬 저장 상태 보호 중</Chip>
+          <Copy style={styles.offlineHint}>{storageError}</Copy>
+        </Surface>
       ) : null}
 
       {state.isOffline ? (

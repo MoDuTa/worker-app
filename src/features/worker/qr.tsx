@@ -64,10 +64,13 @@ export function QrTabScreen() {
   const [faultBikeId, setFaultBikeId] = useState('');
   const [faultMemo, setFaultMemo] = useState('');
 
-  // Inline F-FOP-08 A1 (현장 미발견 보고)
+  // Inline F-FOP-08 A1 (현장 미발견 보고 — 방문 ID 단위로 선택·메모 격리)
   const [showNotFoundForm, setShowNotFoundForm] = useState(false);
-  const [notFoundBikeId, setNotFoundBikeId] = useState('');
-  const [notFoundMemo, setNotFoundMemo] = useState('');
+  const [notFoundDraft, setNotFoundDraft] = useState<{ stopId: string; bikeId: string; memo: string }>({
+    stopId: '',
+    bikeId: '',
+    memo: '',
+  });
 
   const requestedCamera = useRef(false);
   const lastScanned = useRef<{ code: string; at: number }>({ code: '', at: 0 });
@@ -100,9 +103,14 @@ export function QrTabScreen() {
         ? '마지막 QR 위치'
         : '수동 선택';
 
-  const matchingStop = state.routePlan?.stops.find(
-    (s) => s.targetType === activeLocType && s.targetId === activeLocId,
-  );
+  const matchingStop = useMemo(() => {
+    const stops = state.routePlan?.stops ?? [];
+    const activeMatch = stops.find(
+      (s) => s.targetType === activeLocType && s.targetId === activeLocId && isActiveStopStatus(s.status),
+    );
+    if (activeMatch) return activeMatch;
+    return [...stops].reverse().find((s) => s.targetType === activeLocType && s.targetId === activeLocId);
+  }, [activeLocId, activeLocType, state.routePlan?.stops]);
   const nextActiveStop = getCurrentActiveStop(state.routePlan);
 
   const normalCount = state.load.normalBikes.length;
@@ -138,6 +146,14 @@ export function QrTabScreen() {
       .map((b) => b.id);
     return Array.from(new Set([...fromReports, ...stationFaults]));
   }, [matchingStop, state.bikes]);
+
+  const currentStopId = matchingStop?.id ?? '';
+  const activeNotFoundDraft =
+    notFoundDraft.stopId === currentStopId ? notFoundDraft : { stopId: currentStopId, bikeId: '', memo: '' };
+  const selectedNotFoundBikeId = notFoundCandidates.includes(activeNotFoundDraft.bikeId)
+    ? activeNotFoundDraft.bikeId
+    : (notFoundCandidates[0] ?? '');
+  const notFoundMemo = activeNotFoundDraft.memo;
 
   const canReportNotFound =
     !!state.session?.active &&
@@ -308,21 +324,89 @@ export function QrTabScreen() {
     setShowFaultForm(false);
   }
 
-  function handleSubmitNotFound() {
-    if (!matchingStop) return;
-    const targetBike = notFoundBikeId.trim() || notFoundCandidates[0] || '';
-    if (!targetBike) {
-      setFeedback({ tone: 'red', title: '자전거 선택 필요', detail: '현장에서 찾지 못한 대상 자전거를 선택해 주세요.' });
+  function handleConfirmChoice(bikeId: string, action: WorkAction) {
+    if (!state.session?.active) {
+      setPendingConfirm(null);
+      setFeedback({
+        tone: 'amber',
+        title: '업무 세션이 종료되었어요',
+        detail: '홈 탭에서 업무를 다시 시작한 뒤 QR 작업을 진행해 주세요.',
+      });
       return;
     }
-    const res = reportNotFound(matchingStop.id, targetBike, notFoundMemo);
+    if (state.isOffline) {
+      setPendingConfirm(null);
+      setFeedback({
+        tone: 'red',
+        title: '오프라인 상태에서는 처리할 수 없어요',
+        detail: '네트워크 연결을 확인한 뒤 다시 스캔해 주세요.',
+      });
+      return;
+    }
+
+    // 확인 버튼을 누르는 시점의 최신 자전거·적재·작업 위치 기준으로 작업 가능 여부를 재검증
+    const { bike, inference, error } = inspectQrBike(bikeId);
+    if (error || !bike || !inference) {
+      setPendingConfirm(null);
+      setFeedback({
+        tone: 'red',
+        title: '작업 조건 재검증 실패',
+        detail: error ?? '자전거 상태를 확인할 수 없어 기존 확인 작업을 취소했습니다.',
+      });
+      return;
+    }
+    if (inference.kind === 'blocked') {
+      setPendingConfirm(null);
+      setFeedback({
+        tone: 'red',
+        title: `${bike.id} 처리 불가 (상태 변경)`,
+        detail: inference.reason,
+      });
+      return;
+    }
+    if (inference.kind === 'ready') {
+      if (inference.action === action) {
+        commitAction(bike.id, action, inference.warning);
+      } else {
+        setPendingConfirm(null);
+        setFeedback({
+          tone: 'amber',
+          title: `${bike.id} 작업 조건이 변경되었어요`,
+          detail: `현재 기준 권장 작업은 '${formatActionLabel(inference.action)}'입니다. 다시 스캔해 확인해 주세요.`,
+        });
+      }
+      return;
+    }
+    const stillAllowed = inference.choices.some((c) => c.action === action);
+    if (!stillAllowed) {
+      setPendingConfirm(null);
+      setFeedback({
+        tone: 'amber',
+        title: `${bike.id} 선택한 작업이 더 이상 유효하지 않아요`,
+        detail: inference.reason,
+      });
+      return;
+    }
+    commitAction(bike.id, action);
+  }
+
+  function handleSubmitNotFound() {
+    if (!matchingStop) return;
+    if (!selectedNotFoundBikeId || !notFoundCandidates.includes(selectedNotFoundBikeId)) {
+      setFeedback({
+        tone: 'red',
+        title: '자전거 선택 오류',
+        detail: '현재 방문의 고장·신고 회수 대상 자전거만 미발견 보고할 수 있어요.',
+      });
+      return;
+    }
+    const res = reportNotFound(matchingStop.id, selectedNotFoundBikeId, notFoundMemo);
     if (!res.ok) {
       setFeedback({ tone: 'red', title: '미발견 보고 불가', detail: res.reason });
       return;
     }
-    setFeedback({ tone: 'amber', title: `현장 미발견 보고 완료 · ${targetBike}`, detail: res.message });
-    setNotFoundBikeId('');
-    setNotFoundMemo('');
+    setFeedback({ tone: 'amber', title: `현장 미발견 보고 완료 · ${selectedNotFoundBikeId}`, detail: res.message });
+    setNotFoundDraft({ stopId: currentStopId, bikeId: '', memo: '' });
     setShowNotFoundForm(false);
   }
 
@@ -508,17 +592,25 @@ export function QrTabScreen() {
             icon="check"
             compact
             onPress={() => {
-              const res = finishCurrentStop(stopConflict.conflictStopId);
+              const res = finishCurrentStop(stopConflict.conflictStopId, { preserveActiveLocation: true });
               if (!res.ok) {
                 setFeedback({ tone: 'red', title: '방문 완료 보류', detail: res.reason });
                 return;
               }
               setStopConflict(null);
-              setFeedback({
-                tone: 'green',
-                title: `${stopConflict.conflictStopName} 방문 완료 확정`,
-                detail: '이제 현재 위치에서 새 QR 작업을 계속 진행할 수 있어요.',
-              });
+              if (res.preservedLocationValid === false) {
+                setFeedback({
+                  tone: 'amber',
+                  title: `${stopConflict.conflictStopName} 방문 완료 · 위치 재선택 필요`,
+                  detail: `현재 선택된 위치(${activeLocName})는 취소되었거나 더 이상 작업 가능하지 않습니다. 상단 '위치 변경'에서 작업 위치를 다시 선택해 주세요.`,
+                });
+              } else {
+                setFeedback({
+                  tone: 'green',
+                  title: `${stopConflict.conflictStopName} 방문 완료 확정`,
+                  detail: `현재 선택된 위치(${activeLocName})를 유지했습니다. 이제 새 QR 작업을 계속 진행할 수 있어요.`,
+                });
+              }
             }}
           />
           <Button
@@ -588,7 +680,7 @@ export function QrTabScreen() {
               key={choice.action}
               title={choice.label}
               icon="check"
-              onPress={() => commitAction(pendingConfirm.bike.id, choice.action)}
+              onPress={() => handleConfirmChoice(pendingConfirm.bike.id, choice.action)}
             />
           ))}
           <Button title="취소" secondary compact onPress={() => setPendingConfirm(null)} />
@@ -753,11 +845,17 @@ export function QrTabScreen() {
               {notFoundCandidates.length > 0 ? (
                 <View style={styles.quickGrid}>
                   {notFoundCandidates.map((id) => {
-                    const selected = (notFoundBikeId || notFoundCandidates[0]) === id;
+                    const selected = selectedNotFoundBikeId === id;
                     return (
                       <Pressable
                         key={id}
-                        onPress={() => setNotFoundBikeId(id)}
+                        onPress={() =>
+                          setNotFoundDraft({
+                            stopId: currentStopId,
+                            bikeId: id,
+                            memo: notFoundMemo,
+                          })
+                        }
                         style={[styles.miniPill, selected && styles.miniPillDanger]}>
                         <Copy style={[styles.miniPillText, selected && { color: color.danger }]}>{id}</Copy>
                       </Pressable>
@@ -770,13 +868,19 @@ export function QrTabScreen() {
                 placeholder="예: 대여소 및 반경 30m 주변 수색했으나 자전거 미발견"
                 value={notFoundMemo}
                 maxLength={300}
-                onChangeText={setNotFoundMemo}
+                onChangeText={(text) =>
+                  setNotFoundDraft({
+                    stopId: currentStopId,
+                    bikeId: selectedNotFoundBikeId,
+                    memo: text,
+                  })
+                }
               />
               <Button
                 title="현장 미발견 보고 제출"
                 danger
                 compact
-                disabled={notFoundMemo.trim().length < 5 || state.isOffline}
+                disabled={!selectedNotFoundBikeId || notFoundMemo.trim().length < 5 || state.isOffline}
                 onPress={handleSubmitNotFound}
               />
             </View>

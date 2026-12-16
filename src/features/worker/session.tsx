@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { router } from 'expo-router';
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   createScanUuid,
   endpointForAction,
@@ -9,13 +9,14 @@ import {
   validateSkipReason,
 } from './api';
 import type { MapCoordinate } from './map-camera';
-import { distanceMeters } from './map-location';
+import { distanceMeters, readMapLocation } from './map-location';
 import {
   buildServerRoutePlan,
   getCurrentActiveStop,
   getInProgressStop,
   incrementStopActual,
   inferQrAction,
+  isActiveStopStatus,
   normalizeBikeCode,
   type QrInferenceResult,
 } from './engine';
@@ -54,6 +55,7 @@ const STORAGE_KEY = 'moduta-worker-state-v3';
 
 export type WorkerState = {
   driverId: string | null;
+  ownerDriverId: string | null; // 업무 상태(세션·동선·적재) 소유 기사 ID — 로그아웃/계정 전환 시 분리
   rememberMe: boolean;
   onboardingCompleted: boolean;
   session: WorkSession | null;
@@ -75,10 +77,69 @@ export type WorkerState = {
   isOffline: boolean;
 };
 
+function isLoadingAction(action: WorkAction): boolean {
+  return action === 'normal_pickup' || action === 'fault_pickup' || action === 'center_load_normal';
+}
+
+function countPendingLoads(st: WorkerState): number {
+  if (!st.driverId || !st.session?.active) return 0;
+  return st.uncertainRequests.filter(
+    (r) => r.driverId === st.driverId && r.sessionId === st.session?.id && isLoadingAction(r.action),
+  ).length;
+}
+
+function buildDriverCleanOperationalState(
+  match: DriverAccount,
+  stations: Station[],
+  bikes: BikeRecord[],
+  now: number,
+) {
+  const targetCenter = centerFor(match.centerId);
+  const ownedLoad: DriverLoad = {
+    normalBikes: bikes
+      .filter((b) => b.locationType === 'truck' && b.locationId === match.id && b.status === 'normal')
+      .map((b) => b.id),
+    faultBikes: bikes
+      .filter((b) => b.locationType === 'truck' && b.locationId === match.id && b.status === 'fault')
+      .map((b) => b.id),
+  };
+  const session: WorkSession = {
+    id: 'sess-login-' + now,
+    driverId: match.id,
+    centerId: targetCenter.id,
+    startedAt: now,
+    active: true,
+  };
+  const routePlan =
+    match.id === 'driver-01'
+      ? createSeedRoutePlanA(now)
+      : buildServerRoutePlan({
+          previousPlan: null,
+          center: targetCenter,
+          driverId: match.id,
+          stations,
+          bikes,
+          load: ownedLoad,
+          origin: targetCenter,
+          skippedIds: [],
+          now,
+        });
+  const firstActive = getCurrentActiveStop(routePlan);
+  const activeLocation: ActiveWorkLocation = firstActive
+    ? { type: firstActive.targetType, id: firstActive.targetId, source: 'manual' }
+    : {
+        type: 'station',
+        id: stations.find((s) => s.centerId === targetCenter.id)?.id ?? targetCenter.id,
+        source: 'manual',
+      };
+  return { session, load: ownedLoad, routePlan, activeLocation };
+}
+
 function createInitialState(): WorkerState {
   const baseNow = Date.now();
   return {
     driverId: 'driver-01',
+    ownerDriverId: 'driver-01',
     rememberMe: true,
     onboardingCompleted: true,
     session: {
@@ -141,6 +202,7 @@ export type DynamicEventKind =
 export type WorkerContextValue = {
   state: WorkerState;
   ready: boolean;
+  storageError: string | null;
   driver: DriverAccount | null;
   center: Center;
   centerStations: Station[];
@@ -161,7 +223,10 @@ export type WorkerContextValue = {
   reportFaultFound: (bikeId: string, memo: string) => { ok: true; message: string } | { ok: false; reason: string };
   reportNotFound: (stopId: string, bikeId: string, memo: string) => { ok: true; message: string } | { ok: false; reason: string };
   requeryUncertainQr: (requestId: string) => { ok: boolean; message: string };
-  finishCurrentStop: (stopId: string) => { ok: true } | { ok: false; reason: string };
+  finishCurrentStop: (
+    stopId: string,
+    options?: { preserveActiveLocation?: boolean },
+  ) => { ok: true; preservedLocationValid?: boolean; nextStopName?: string } | { ok: false; reason: string };
   markAlertRead: (alertId: string) => void;
   markAllAlertsRead: () => void;
   toggleSimulateUncertainQr: () => void;
@@ -178,27 +243,62 @@ export function openWorkerScreen(screen: WorkerScreen, params?: Record<string, s
 export function WorkerProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<WorkerState>(createInitialState);
   const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const liveStateRef = useRef<WorkerState>(state);
+  const storageCanWriteRef = useRef(false);
 
-  // Restore saved state on relaunch (F-FOP-05 session restore, R-FOP-03 load persistence)
+  useEffect(() => {
+    liveStateRef.current = state;
+  }, [state]);
+
+  // Restore saved state on relaunch — distinguish first run (raw === null) vs storage/parse failure
+  // so transient read errors NEVER overwrite existing stored local history/load/pending QR work.
   useEffect(() => {
     let active = true;
     async function restore() {
       try {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
-        if (active && raw) {
-          const parsed: Partial<WorkerState> = JSON.parse(raw);
-          const keepLogin = !!parsed.driverId && parsed.rememberMe !== false;
-          setState((base) => ({
-            ...base,
-            ...parsed,
-            driverId: keepLogin ? (parsed.driverId ?? null) : null,
-            onboardingCompleted: keepLogin && parsed.onboardingCompleted === true,
-            load: parsed.load ?? base.load,
-            notFoundReports: parsed.notFoundReports ?? [],
-          }));
+        if (!active) return;
+        if (raw === null) {
+          storageCanWriteRef.current = true;
+          setStorageError(null);
+          return;
         }
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Invalid persisted worker snapshot');
+        }
+        const snapshot = parsed as Partial<WorkerState>;
+        const keepLogin = !!snapshot.driverId && snapshot.rememberMe !== false;
+        const ownerId = snapshot.ownerDriverId ?? snapshot.driverId ?? 'driver-01';
+        storageCanWriteRef.current = true;
+        setStorageError(null);
+        setState((base) => {
+          const restored: WorkerState = {
+            ...base,
+            ...snapshot,
+            ownerDriverId: ownerId,
+            driverId: keepLogin ? (snapshot.driverId ?? null) : null,
+            onboardingCompleted: keepLogin && snapshot.onboardingCompleted === true,
+            load: snapshot.load ?? base.load,
+            notFoundReports: snapshot.notFoundReports ?? [],
+            uncertainRequests: (snapshot.uncertainRequests ?? []).map((req) => ({
+              ...req,
+              driverId: req.driverId ?? ownerId,
+              sessionId: req.sessionId ?? snapshot.session?.id ?? '',
+            })),
+          };
+          liveStateRef.current = restored;
+          return restored;
+        });
       } catch {
-        // Fresh mock state on storage read failure
+        // Do NOT overwrite STORAGE_KEY when read/parse failed so existing local data is protected
+        storageCanWriteRef.current = false;
+        if (active) {
+          setStorageError(
+            '저장된 로컬 업무 상태를 읽지 못했습니다. 기존 데이터 보호를 위해 자동 저장을 일시 중지했습니다.',
+          );
+        }
       } finally {
         if (active) setReady(true);
       }
@@ -210,13 +310,16 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !storageCanWriteRef.current) return;
     const toSave: WorkerState = {
       ...state,
       driverId: state.rememberMe ? state.driverId : null,
+      ownerDriverId: state.ownerDriverId,
       onboardingCompleted: state.rememberMe ? state.onboardingCompleted : false,
     };
-    void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(toSave)).catch(() => undefined);
+    void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(toSave)).catch(() => {
+      setStorageError('로컬 상태 저장에 실패했습니다. 저장 공간을 확인해 주세요.');
+    });
   }, [ready, state]);
 
   const driver = useMemo(
@@ -273,18 +376,24 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       let nextBikes = prev.bikes;
       let nextStations = prev.stations;
 
+      const priorBike = prev.bikes.find((b) => b.id === bikeId);
+
       if (action === 'normal_pickup') {
         normalSet.add(bikeId);
+        const deductStationId = priorBike?.locationType === 'station' ? priorBike.locationId : locationId;
         nextBikes = prev.bikes.map((b) =>
           b.id === bikeId
             ? { ...b, status: 'normal', rentalStatus: 'in_transit', locationType: 'truck', locationId: drvId }
             : b,
         );
         nextStations = prev.stations.map((s) =>
-          s.id === locationId ? { ...s, normalBikes: Math.max(0, s.normalBikes - 1) } : s,
+          s.id === deductStationId ? { ...s, normalBikes: Math.max(0, s.normalBikes - 1) } : s,
         );
       } else if (action === 'fault_pickup') {
         faultSet.add(bikeId);
+        // 작업 전 자전거의 실제 보관 위치와 기존 재고 분류(정상 vs 고장)를 기준으로 차감
+        const deductStationId = priorBike?.locationType === 'station' ? priorBike.locationId : locationId;
+        const wasNormal = priorBike?.status === 'normal';
         nextBikes = prev.bikes.map((b) =>
           b.id === bikeId
             ? {
@@ -298,9 +407,12 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
               }
             : b,
         );
-        nextStations = prev.stations.map((s) =>
-          s.id === locationId ? { ...s, faultBikes: Math.max(0, s.faultBikes - 1) } : s,
-        );
+        nextStations = prev.stations.map((s) => {
+          if (s.id !== deductStationId) return s;
+          return wasNormal
+            ? { ...s, normalBikes: Math.max(0, s.normalBikes - 1) }
+            : { ...s, faultBikes: Math.max(0, s.faultBikes - 1) };
+        });
       } else if (action === 'normal_deploy') {
         normalSet.delete(bikeId);
         nextBikes = prev.bikes.map((b) =>
@@ -439,6 +551,117 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  // Idempotent settlement helper for both auto-recovery and manual re-query:
+  // ensures each UUID mutates inventory/load/stops at most ONCE, and never applies after session end or capacity overflow.
+  const settleUncertainInState = useCallback(
+    (
+      prev: WorkerState,
+      requestId: string,
+      now: number,
+      confirmNote: string,
+      failNote: string,
+    ): { next: WorkerState; status: 'confirmed' | 'failed' | 'already_settled' | 'missing'; bikeId?: string; detail: string } => {
+      const req = prev.uncertainRequests.find((r) => r.id === requestId);
+      if (!req) {
+        return { next: prev, status: 'missing', detail: '이미 정산되었거나 존재하지 않는 요청입니다.' };
+      }
+
+      const remaining = prev.uncertainRequests.filter((r) => r.id !== requestId);
+      const existingLog = prev.logs.find((l) => l.scanUuid === req.scanUuid);
+
+      // Idempotency guard: if this UUID was already confirmed or failed, remove queue item without re-applying
+      if (existingLog && (existingLog.status === 'confirmed' || existingLog.status === 'failed')) {
+        return {
+          next: { ...prev, uncertainRequests: remaining },
+          status: 'already_settled',
+          bikeId: req.bikeId,
+          detail:
+            existingLog.status === 'confirmed'
+              ? `${req.bikeId} 요청(UUID ${req.scanUuid.slice(0, 8)}…)은 이미 확정 반영되었습니다.`
+              : `${req.bikeId} 요청(UUID ${req.scanUuid.slice(0, 8)}…)은 이미 미반영 실패로 정산되었습니다.`,
+        };
+      }
+
+      // Session / driver ownership guard: ended session or switched driver must never mutate load/inventory
+      const sessionValid =
+        !!prev.session?.active &&
+        prev.session.id === req.sessionId &&
+        prev.driverId === req.driverId;
+      if (!sessionValid) {
+        const next: WorkerState = {
+          ...prev,
+          uncertainRequests: remaining,
+          logs: prev.logs.map((l) =>
+            l.scanUuid === req.scanUuid
+              ? { ...l, status: 'failed' as const, note: '세션 종료 또는 계정 전환으로 미반영 정산' }
+              : l,
+          ),
+        };
+        return {
+          next,
+          status: 'failed',
+          bikeId: req.bikeId,
+          detail: `${req.bikeId} 요청은 세션이 종료되어 적재·재고에 반영하지 않고 실패 정산했습니다.`,
+        };
+      }
+
+      if (req.willResolveTo === 'failed') {
+        const next: WorkerState = {
+          ...prev,
+          uncertainRequests: remaining,
+          logs: prev.logs.map((l) =>
+            l.scanUuid === req.scanUuid ? { ...l, status: 'failed' as const, note: failNote } : l,
+          ),
+        };
+        return {
+          next,
+          status: 'failed',
+          bikeId: req.bikeId,
+          detail: `${req.bikeId} 재조회 결과 서버에 반영되지 않아 실패로 정산했습니다.`,
+        };
+      }
+
+      // Capacity guard on delayed confirmation: never exceed MAX_TRUCK_CAPACITY
+      const confirmedTotal = prev.load.normalBikes.length + prev.load.faultBikes.length;
+      if (isLoadingAction(req.action) && confirmedTotal >= MAX_TRUCK_CAPACITY) {
+        const next: WorkerState = {
+          ...prev,
+          uncertainRequests: remaining,
+          logs: prev.logs.map((l) =>
+            l.scanUuid === req.scanUuid
+              ? { ...l, status: 'failed' as const, note: `최대 적재량(${MAX_TRUCK_CAPACITY}대) 초과로 미반영 정산` }
+              : l,
+          ),
+        };
+        return {
+          next,
+          status: 'failed',
+          bikeId: req.bikeId,
+          detail: `${req.bikeId} 확정 시 최대 적재량(${MAX_TRUCK_CAPACITY}대)을 초과하여 반영하지 않았습니다.`,
+        };
+      }
+
+      const { next } = applyQrConfirmed(
+        { ...prev, uncertainRequests: remaining },
+        req.bikeId,
+        req.action,
+        req.locationType,
+        req.locationId,
+        req.locationName,
+        now,
+        req.scanUuid,
+        confirmNote,
+      );
+      return {
+        next,
+        status: 'confirmed',
+        bikeId: req.bikeId,
+        detail: `${req.bikeId} 동일 UUID 재조회로 서버 반영 확정을 확인했습니다.`,
+      };
+    },
+    [applyQrConfirmed],
+  );
+
   // F-FOP-11: 미확정(처리 중) QR 스캔 15초 초과 시 30초 주기 자동 확인(데모 체감을 위해 5초마다 15초 경과 여부 검사)
   useEffect(() => {
     if (!ready || state.uncertainRequests.length === 0 || state.isOffline) return;
@@ -449,51 +672,52 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         const due = prev.uncertainRequests.filter((r) => now - r.requestedAt >= UNCERTAIN_SCAN_AGE_MS);
         if (due.length === 0) return prev;
 
-        let working = {
-          ...prev,
-          uncertainRequests: prev.uncertainRequests.filter((r) => now - r.requestedAt < UNCERTAIN_SCAN_AGE_MS),
-        };
+        let working = prev;
+        const confirmedBikes: string[] = [];
+        const failedBikes: string[] = [];
         for (const req of due) {
-          if (req.willResolveTo === 'failed') {
-            working = {
-              ...working,
-              logs: working.logs.map((l) =>
-                l.scanUuid === req.scanUuid ? { ...l, status: 'failed' as const, note: '자동 재확인 결과 미반영 실패' } : l,
-              ),
-            };
-          } else {
-            const { next } = applyQrConfirmed(
-              working,
-              req.bikeId,
-              req.action,
-              req.locationType,
-              req.locationId,
-              req.locationName,
-              now,
-              req.scanUuid,
-              '30초 자동 확인 완료 (F-FOP-11)',
-            );
-            working = next;
-          }
+          const settled = settleUncertainInState(
+            working,
+            req.id,
+            now,
+            '30초 자동 확인 완료 (F-FOP-11)',
+            '자동 재확인 결과 미반영 실패',
+          );
+          working = settled.next;
+          if (settled.status === 'confirmed') confirmedBikes.push(req.bikeId);
+          else if (settled.status === 'failed') failedBikes.push(req.bikeId);
         }
-        return {
+
+        if (confirmedBikes.length === 0 && failedBikes.length === 0) {
+          liveStateRef.current = working;
+          return working;
+        }
+
+        const next: WorkerState = {
           ...working,
           alerts: [
             {
               id: 'alert-auto-qr-' + now,
               type: 'system',
-              title: `미확정 QR ${due.length}건 자동 확인 완료`,
-              body: `${due.map((d) => d.bikeId).join(', ')} 스캔이 동일 UUID 멱등 재확인으로 확정되었습니다.`,
+              title: `미확정 QR ${confirmedBikes.length + failedBikes.length}건 자동 정산 완료`,
+              body: [
+                confirmedBikes.length > 0 ? `확정: ${confirmedBikes.join(', ')}` : '',
+                failedBikes.length > 0 ? `미반영 실패: ${failedBikes.join(', ')}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · '),
               timestamp: now,
               read: false,
             },
             ...working.alerts,
           ],
         };
+        liveStateRef.current = next;
+        return next;
       });
     }, 5000);
     return () => clearInterval(timer);
-  }, [applyQrConfirmed, ready, state.isOffline, state.uncertainRequests.length]);
+  }, [ready, settleUncertainInState, state.isOffline, state.uncertainRequests.length]);
 
   const login = useCallback((loginId: string, password: string, rememberMe: boolean) => {
     const trimmed = loginId.trim().toLowerCase();
@@ -502,74 +726,125 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       return { ok: false as const, error: '기사 계정 또는 비밀번호가 맞지 않아요.' };
     }
     setState((prev) => {
-      const switchingDriver = prev.driverId && prev.driverId !== match.id;
+      const now = Date.now();
+      // 로그인 표시 상태(driverId)가 null이어도 업무 상태 소유자(ownerDriverId)를 기준으로 동일 기사 여부를 판정
+      const switchingDriver = prev.ownerDriverId !== match.id;
+      if (switchingDriver) {
+        const clean = buildDriverCleanOperationalState(match, prev.stations, prev.bikes, now);
+        const next: WorkerState = {
+          ...prev,
+          driverId: match.id,
+          ownerDriverId: match.id,
+          rememberMe,
+          session: clean.session,
+          load: clean.load,
+          routePlan: clean.routePlan,
+          skippedStopIds: [],
+          uncertainRequests: [],
+          gpsCoordinate: null,
+          gpsUpdatedAt: null,
+          lastQrLocation: null,
+          activeLocation: clean.activeLocation,
+        };
+        liveStateRef.current = next;
+        return next;
+      }
+
       const targetCenter = centerFor(match.centerId);
-      const nextSession = switchingDriver
-        ? {
-            id: 'sess-login-' + Date.now(),
-            driverId: match.id,
-            centerId: targetCenter.id,
-            startedAt: Date.now(),
-            active: true,
-          }
-        : prev.session;
       const nextPlan =
-        nextSession?.active
-          ? (!switchingDriver && prev.routePlan) ||
+        prev.session?.active
+          ? prev.routePlan ??
             (match.id === 'driver-01'
-              ? createSeedRoutePlanA()
+              ? createSeedRoutePlanA(now)
               : buildServerRoutePlan({
                   previousPlan: null,
                   center: targetCenter,
                   driverId: match.id,
                   stations: prev.stations,
                   bikes: prev.bikes,
-                  load: switchingDriver ? { normalBikes: [], faultBikes: [] } : prev.load,
+                  load: prev.load,
                   origin: prev.gpsCoordinate ?? targetCenter,
-                  skippedIds: [],
+                  skippedIds: prev.skippedStopIds,
+                  now,
                 }))
           : null;
       const firstActive = getCurrentActiveStop(nextPlan);
-      return {
+      const next: WorkerState = {
         ...prev,
         driverId: match.id,
+        ownerDriverId: match.id,
         rememberMe,
-        session: nextSession,
-        load: switchingDriver ? { normalBikes: [], faultBikes: [] } : prev.load,
         routePlan: nextPlan,
-        activeLocation: firstActive
-          ? { type: firstActive.targetType, id: firstActive.targetId, source: 'manual' }
-          : prev.activeLocation ?? {
-              type: 'station',
-              id: prev.stations.find((s) => s.centerId === targetCenter.id)?.id ?? '',
-              source: 'manual',
-            },
+        activeLocation:
+          prev.activeLocation ??
+          (firstActive
+            ? { type: firstActive.targetType, id: firstActive.targetId, source: 'manual' }
+            : {
+                type: 'station',
+                id: prev.stations.find((s) => s.centerId === targetCenter.id)?.id ?? targetCenter.id,
+                source: 'manual',
+              }),
       };
+      liveStateRef.current = next;
+      return next;
     });
     return { ok: true as const };
   }, []);
 
   const completeOnboarding = useCallback(() => {
-    setState((prev) => ({ ...prev, onboardingCompleted: true }));
+    setState((prev) => {
+      const next = { ...prev, onboardingCompleted: true };
+      liveStateRef.current = next;
+      return next;
+    });
   }, []);
 
   const logout = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      driverId: null,
-      onboardingCompleted: false,
-      rememberMe: false,
-    }));
+    setState((prev) => {
+      const next: WorkerState = {
+        ...prev,
+        driverId: null,
+        onboardingCompleted: false,
+        rememberMe: false,
+      };
+      liveStateRef.current = next;
+      return next;
+    });
   }, []);
 
   const resetDemoData = useCallback(() => {
+    storageCanWriteRef.current = true;
+    setStorageError(null);
     const fresh = createInitialState();
-    setState((prev) => ({
-      ...fresh,
-      driverId: prev.driverId,
-      rememberMe: prev.rememberMe,
-      onboardingCompleted: prev.onboardingCompleted,
-    }));
+    setState((prev) => {
+      const currentDriver = driverAccounts.find((d) => d.id === prev.driverId);
+      if (!currentDriver || currentDriver.id === 'driver-01') {
+        const next: WorkerState = {
+          ...fresh,
+          driverId: prev.driverId,
+          ownerDriverId: prev.driverId ?? 'driver-01',
+          rememberMe: prev.rememberMe,
+          onboardingCompleted: prev.onboardingCompleted,
+        };
+        liveStateRef.current = next;
+        return next;
+      }
+      const clean = buildDriverCleanOperationalState(currentDriver, fresh.stations, fresh.bikes, Date.now());
+      const next: WorkerState = {
+        ...fresh,
+        driverId: currentDriver.id,
+        ownerDriverId: currentDriver.id,
+        rememberMe: prev.rememberMe,
+        onboardingCompleted: prev.onboardingCompleted,
+        session: clean.session,
+        load: clean.load,
+        routePlan: clean.routePlan,
+        lastQrLocation: null,
+        activeLocation: clean.activeLocation,
+      };
+      liveStateRef.current = next;
+      return next;
+    });
   }, []);
 
   // F-FOP-05: 업무 시작 시 소속 센터 배정 여부 · 계정 잠금 상태(정상) · 기존 활성 세션 부재 검증
@@ -843,70 +1118,105 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         gpsCoordinate: coordinate,
         gpsUpdatedAt: now,
         routePlan: nextPlan,
-        activeLocation: arrivalCandidate
-          ? { type: arrivalCandidate.type, id: arrivalCandidate.id, source: 'gps_candidate' }
-          : prev.activeLocation,
+        activeLocation:
+          arrivalCandidate && prev.activeLocation?.source !== 'manual'
+            ? { type: arrivalCandidate.type, id: arrivalCandidate.id, source: 'gps_candidate' }
+            : prev.activeLocation,
       };
     });
   }, []);
 
+  // NF-FOP-02: 활성 업무 세션 동안만 GPS 위치 조회 연결 (세션 종료 시 즉시 중단, 조회 실패 시 기존 수동 선택 유지)
+  useEffect(() => {
+    if (!ready || !state.session?.active || !state.session?.id) return;
+    const activeSessionId = state.session.id;
+    let cancelled = false;
+
+    const pollLocation = async () => {
+      const result = await readMapLocation();
+      if (cancelled) return;
+      if ('coordinate' in result) {
+        const cur = liveStateRef.current;
+        if (cur.session?.active && cur.session.id === activeSessionId) {
+          updateGpsLocation(result.coordinate);
+        }
+      }
+    };
+
+    void pollLocation();
+    const timer = setInterval(() => {
+      void pollLocation();
+    }, 30_000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [ready, state.session?.active, state.session?.id, updateGpsLocation]);
+
   const selectWorkLocation = useCallback(
     (type: LocationType, id: string, source: ActiveWorkLocation['source'] = 'manual') => {
-      setState((prev) => ({
-        ...prev,
-        activeLocation: { type, id, source },
-      }));
+      setState((prev) => {
+        const next: WorkerState = {
+          ...prev,
+          activeLocation: { type, id, source },
+        };
+        liveStateRef.current = next;
+        return next;
+      });
     },
     [],
   );
 
   const inspectQrBike = useCallback(
     (rawCode: string): { bike?: BikeRecord; inference?: QrInferenceResult; error?: string } => {
+      const cur = liveStateRef.current;
       const code = normalizeBikeCode(rawCode);
       if (!code) return { error: '자전거 QR 번호를 입력해 주세요.' };
-      const bike = state.bikes.find((b) => b.id === code);
+      const bike = cur.bikes.find((b) => b.id === code);
       if (!bike) {
         return { error: `등록되지 않은 자전거(${code})입니다. 현장 QR 번호를 확인해 주세요.` };
       }
 
-      const loc = resolveActiveLocation(state);
-      const station = loc.type === 'station' ? state.stations.find((s) => s.id === loc.id) : undefined;
+      const loc = resolveActiveLocation(cur);
+      const station = loc.type === 'station' ? cur.stations.find((s) => s.id === loc.id) : undefined;
       const inference = inferQrAction({
         bike,
         locationType: loc.type,
         locationId: loc.id,
-        load: state.load,
+        load: cur.load,
         station,
         center,
       });
       return { bike, inference };
     },
-    [center, resolveActiveLocation, state],
+    [center, resolveActiveLocation],
   );
 
-  // S1, F-FOP-07, F-FOP-08: 공통 검증 + 오프라인 차단 + 미완료 이탈 차단 + 취소 대여소 차단 + UUID 멱등 처리
+  // S1, F-FOP-07, F-FOP-08: 공통 검증 + 오프라인 차단 + 미완료/처리중 이탈 차단 + 취소 대여소 차단 + UUID 멱등 처리
   const executeQrWork = useCallback(
     (bikeId: string, action: WorkAction): QrSubmitOutcome => {
-      if (state.isOffline) {
+      const cur = liveStateRef.current;
+      if (cur.isOffline) {
         return {
           ok: false,
           status: 'offline',
           message: '통신이 단절된 오프라인 상태에서는 신규 QR 스캔을 전송할 수 없습니다. 온라인 연결 후 스캔해 주세요.',
         };
       }
-      if (!state.driverId) {
+      if (!cur.driverId) {
         return { ok: false, status: 'blocked', message: '먼저 기사 계정으로 로그인해 주세요.' };
       }
-      if (!state.session?.active) {
+      if (!cur.session?.active) {
         return { ok: false, status: 'blocked', message: '홈 화면에서 업무를 시작한 뒤 QR 작업을 진행할 수 있어요.' };
       }
 
-      const loc = resolveActiveLocation(state);
-      const station = loc.type === 'station' ? state.stations.find((s) => s.id === loc.id) : undefined;
+      const loc = resolveActiveLocation(cur);
+      const station = loc.type === 'station' ? cur.stations.find((s) => s.id === loc.id) : undefined;
       const locationName = loc.type === 'center' ? center.name : (station?.name ?? '알 수 없는 대여소');
 
       // R-FOP-05 / S1 E2: 다른 대여소에 방문 완료하지 않은(작업 중) 방문이 있으면 B 대여소 스캔 차단
-      const inProgressStop = getInProgressStop(state.routePlan);
+      const inProgressStop = getInProgressStop(cur.routePlan);
       if (inProgressStop && (inProgressStop.targetType !== loc.type || inProgressStop.targetId !== loc.id)) {
         return {
           ok: false,
@@ -917,18 +1227,33 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      // 첫 QR이 처리 중(processing)인 다른 방문이 남아 있으면 해당 방문 이탈 스캔도 차단 (실패 정산 시 자동 해제)
+      const pendingOtherLoc = cur.uncertainRequests.find(
+        (r) =>
+          r.driverId === cur.driverId &&
+          r.sessionId === cur.session?.id &&
+          (r.locationType !== loc.type || r.locationId !== loc.id),
+      );
+      if (pendingOtherLoc) {
+        return {
+          ok: false,
+          status: 'blocked',
+          message: `"${pendingOtherLoc.locationName}"의 첫 QR 요청(${pendingOtherLoc.bikeId})이 아직 처리 중입니다. 상태 재조회로 결과를 먼저 확인한 뒤 ${locationName} 작업을 진행해 주세요.`,
+        };
+      }
+
       // F-FOP-07 E1 / R-FOP-04: 첫 QR 전 5분 재계산으로 취소된 예정 작업 대여소에서 스캔 시도 시 차단
-      const cancelledMatch = state.routePlan?.stops.find(
+      const cancelledMatch = cur.routePlan?.stops.find(
         (s) => s.targetType === loc.type && s.targetId === loc.id && s.status === 'cancelled',
       );
-      const hasActiveMatch = state.routePlan?.stops.some(
+      const hasActiveMatch = cur.routePlan?.stops.some(
         (s) =>
           s.targetType === loc.type &&
           s.targetId === loc.id &&
-          (s.status === 'pending' || s.status === 'arrived' || s.status === 'in_progress'),
+          isActiveStopStatus(s.status),
       );
       if (cancelledMatch && !hasActiveMatch) {
-        const nextStop = getCurrentActiveStop(state.routePlan);
+        const nextStop = getCurrentActiveStop(cur.routePlan);
         return {
           ok: false,
           status: 'cancelled_stop',
@@ -939,19 +1264,32 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         };
       }
 
-      // Physical constraints check
-      const currentTotal = state.load.normalBikes.length + state.load.faultBikes.length;
-      if (
-        (action === 'normal_pickup' || action === 'fault_pickup' || action === 'center_load_normal') &&
-        currentTotal >= MAX_TRUCK_CAPACITY
-      ) {
+      // 처리 중인 동일 자전거 중복 제출 차단 (새 UUID 발급 방지, 실패 확정 건은 재시도 허용)
+      const pendingSameBike = cur.uncertainRequests.find(
+        (r) => r.bikeId === bikeId && r.driverId === cur.driverId && r.sessionId === cur.session?.id,
+      );
+      if (pendingSameBike) {
         return {
           ok: false,
           status: 'blocked',
-          message: `최대 적재량(${MAX_TRUCK_CAPACITY}대)을 초과할 수 없습니다.`,
+          message: `자전거 ${bikeId}의 이전 요청(UUID ${pendingSameBike.scanUuid.slice(0, 8)}…)이 아직 처리 중입니다. 새로 스캔하지 말고 상태 재조회로 확인해 주세요.`,
         };
       }
-      if (action === 'normal_deploy' && !state.load.normalBikes.includes(bikeId)) {
+
+      // Physical constraints check (확정 적재 + 미확정 상차 예약 합산)
+      const currentTotal = cur.load.normalBikes.length + cur.load.faultBikes.length;
+      const reservedLoads = countPendingLoads(cur);
+      if (isLoadingAction(action) && currentTotal + reservedLoads >= MAX_TRUCK_CAPACITY) {
+        return {
+          ok: false,
+          status: 'blocked',
+          message:
+            reservedLoads > 0
+              ? `확정 적재(${currentTotal}대)와 처리 중 상차(${reservedLoads}대)를 합쳐 최대 적재량(${MAX_TRUCK_CAPACITY}대)에 도달했습니다.`
+              : `최대 적재량(${MAX_TRUCK_CAPACITY}대)을 초과할 수 없습니다.`,
+        };
+      }
+      if (action === 'normal_deploy' && !cur.load.normalBikes.includes(bikeId)) {
         return { ok: false, status: 'blocked', message: '트럭에 적재된 정상 자전거만 배치할 수 있습니다.' };
       }
       if (action === 'center_unload_fault' && loc.type !== 'center') {
@@ -959,7 +1297,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       }
 
       const now = Date.now();
-      const recentDuplicate = state.logs.find(
+      const recentDuplicate = cur.logs.find(
         (l) => l.bikeId === bikeId && l.action === action && l.status === 'confirmed' && now - l.timestamp < 8000,
       );
       if (recentDuplicate) {
@@ -967,12 +1305,18 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       }
 
       const scanUuid = createScanUuid();
+      const activeStop = cur.routePlan?.stops.find(
+        (s) => s.targetType === loc.type && s.targetId === loc.id && isActiveStopStatus(s.status),
+      );
 
       // S1 E3 & F-FOP-11: 응답 불명확 시 성공 표시 금지, '처리 중' 선저장 + 동일 UUID 재확인(30초 주기 자동 확인)
-      if (state.simulateUncertainQr) {
+      if (cur.simulateUncertainQr) {
         const req: UncertainQrRequest = {
-          id: 'unc-' + now,
+          id: 'unc-' + now + '-' + scanUuid.slice(0, 4),
           scanUuid,
+          driverId: cur.driverId,
+          sessionId: cur.session.id,
+          stopId: activeStop?.id,
           bikeId,
           action,
           locationType: loc.type,
@@ -984,11 +1328,11 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
             '응답을 확인하지 못해 처리 중으로 유지됩니다. 성공으로 가정하지 말고 상태 재조회를 누르거나 30초 자동 확인을 기다려 주세요.',
         };
         const processingLog: WorkLog = {
-          id: 'log-proc-' + now,
+          id: 'log-proc-' + now + '-' + scanUuid.slice(0, 4),
           scanUuid,
           bikeId,
           action,
-          driverId: state.driverId,
+          driverId: cur.driverId,
           locationType: loc.type,
           locationId: loc.id,
           locationName,
@@ -996,11 +1340,13 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
           status: 'processing',
           note: '응답 대기 중 (동일 UUID 멱등 재확인 대상)',
         };
-        setState((prev) => ({
-          ...prev,
-          uncertainRequests: [req, ...prev.uncertainRequests],
-          logs: [processingLog, ...prev.logs],
-        }));
+        const nextSnapshot: WorkerState = {
+          ...cur,
+          uncertainRequests: [req, ...cur.uncertainRequests],
+          logs: [processingLog, ...cur.logs],
+        };
+        liveStateRef.current = nextSnapshot;
+        setState(nextSnapshot);
         return {
           ok: false,
           status: 'processing',
@@ -1009,32 +1355,18 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         };
       }
 
-      let createdLog: WorkLog | null = null;
-      setState((prev) => {
-        const result = applyQrConfirmed(prev, bikeId, action, loc.type, loc.id, locationName, now, scanUuid);
-        createdLog = result.log;
-        return result.next;
-      });
+      const result = applyQrConfirmed(cur, bikeId, action, loc.type, loc.id, locationName, now, scanUuid);
+      liveStateRef.current = result.next;
+      setState(result.next);
 
       return {
         ok: true,
         status: 'confirmed',
-        log: createdLog ?? {
-          id: 'log-' + now,
-          scanUuid,
-          bikeId,
-          action,
-          driverId: state.driverId,
-          locationType: loc.type,
-          locationId: loc.id,
-          locationName,
-          timestamp: now,
-          status: 'confirmed',
-        },
+        log: result.log,
         message: `${bikeId} 확정 완료 · 재고와 적재량이 갱신되었어요.`,
       };
     },
-    [applyQrConfirmed, center.name, resolveActiveLocation, state],
+    [applyQrConfirmed, center.name, resolveActiveLocation],
   );
 
   // F-FOP-07 A2: 작업 중 고장 발견 (최대 200자, bike 점검 지정, 트럭 운반 중이면 정상 -1 / 고장 +1)
@@ -1116,6 +1448,20 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      // 선택한 자전거가 현재 방문의 회수 대상(연결 신고 또는 해당 대여소 고장 자전거)인지 검증
+      const validTargets = new Set<string>([
+        ...(stop.linkedReports ?? []).map((r) => r.bikeId),
+        ...state.bikes
+          .filter((b) => b.locationType === 'station' && b.locationId === stop.targetId && b.status === 'fault')
+          .map((b) => b.id),
+      ]);
+      if (!validTargets.has(bikeId)) {
+        return {
+          ok: false as const,
+          reason: `${bikeId}는 현재 방문(${stop.targetName})의 고장·신고 회수 대상이 아닙니다.`,
+        };
+      }
+
       const now = Date.now();
       const linked = stop.linkedReports?.find((r) => r.bikeId === bikeId);
       const nfReport: NotFoundReport = {
@@ -1188,59 +1534,52 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         message: `${bikeId} 현장 미발견 보고가 접수되었습니다. 관리자가 장기 미회수 여부를 최종 확정합니다.`,
       };
     },
-    [state.driverId, state.isOffline, state.routePlan, state.session?.active, state.uncertainRequests.length],
+    [state.bikes, state.driverId, state.isOffline, state.routePlan, state.session?.active, state.uncertainRequests.length],
   );
 
   const requeryUncertainQr = useCallback(
     (requestId: string) => {
-      if (state.isOffline) {
+      const cur = liveStateRef.current;
+      if (cur.isOffline) {
         return { ok: false, message: '오프라인 상태에서는 재조회할 수 없습니다. 온라인 연결 후 다시 시도해 주세요.' };
       }
-      const target = state.uncertainRequests.find((r) => r.id === requestId);
-      if (!target) return { ok: false, message: '재조회할 요청을 찾을 수 없습니다.' };
       const now = Date.now();
-      setState((prev) => {
-        const remaining = prev.uncertainRequests.filter((r) => r.id !== requestId);
-        if (target.willResolveTo === 'failed') {
-          return {
-            ...prev,
-            uncertainRequests: remaining,
-            logs: prev.logs.map((l) =>
-              l.scanUuid === target.scanUuid ? { ...l, status: 'failed' as const, note: '재조회 결과 미반영 실패' } : l,
-            ),
-          };
-        }
-        const { next } = applyQrConfirmed(
-          { ...prev, uncertainRequests: remaining },
-          target.bikeId,
-          target.action,
-          target.locationType,
-          target.locationId,
-          target.locationName,
-          now,
-          target.scanUuid,
-          '동일 UUID 즉시 재조회 확정',
-        );
-        return next;
-      });
-      return {
-        ok: true,
-        message: `${target.bikeId} 동일 UUID 재조회로 서버 반영 확정을 확인했습니다.`,
-      };
+      const settled = settleUncertainInState(
+        cur,
+        requestId,
+        now,
+        '동일 UUID 즉시 재조회 확정',
+        '재조회 결과 미반영 실패',
+      );
+      if (settled.next !== cur) {
+        liveStateRef.current = settled.next;
+        setState(settled.next);
+      }
+      if (settled.status === 'confirmed') {
+        return { ok: true, message: settled.detail };
+      }
+      if (settled.status === 'already_settled') {
+        return { ok: true, message: settled.detail };
+      }
+      return { ok: false, message: settled.detail };
     },
-    [applyQrConfirmed, state.isOffline, state.uncertainRequests],
+    [settleUncertainInState],
   );
 
   // F-FOP-07 & F-FOP-08: 방문 완료 (작업 중 상태 + 미확정 스캔 0건 확인 → 완료 전환 및 재최적화)
   const finishCurrentStop = useCallback(
-    (stopId: string) => {
-      if (state.uncertainRequests.length > 0) {
+    (stopId: string, options?: { preserveActiveLocation?: boolean }) => {
+      const cur = liveStateRef.current;
+      if (cur.uncertainRequests.length > 0) {
         return {
           ok: false as const,
           reason: '미확정(처리 중) QR 스캔이 남아 있어 방문 완료를 보류합니다. 스캔 확정 후 다시 시도해 주세요.',
         };
       }
-      const target = state.routePlan?.stops.find((s) => s.id === stopId);
+      if (!cur.driverId || !cur.session?.active || !cur.routePlan) {
+        return { ok: false as const, reason: '활성 업무 세션에서만 방문을 완료할 수 있습니다.' };
+      }
+      const target = cur.routePlan.stops.find((s) => s.id === stopId);
       if (!target) {
         return { ok: false as const, reason: '완료할 방문지를 찾을 수 없습니다.' };
       }
@@ -1250,61 +1589,90 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
           reason: '최소 1건 이상 QR 스캔을 완료해 작업 중 상태가 된 뒤 방문 완료할 수 있어요. 작업을 하지 않는 경우 건너뛰기 또는 미발견 보고를 이용해 주세요.',
         };
       }
+      const acc = driverAccounts.find((d) => d.id === cur.driverId);
+      if (!acc) {
+        return { ok: false as const, reason: '기사 정보를 확인할 수 없습니다.' };
+      }
 
-      setState((prev) => {
-        if (!prev.driverId || !prev.session?.active || !prev.routePlan) return prev;
-        const stop = prev.routePlan.stops.find((s) => s.id === stopId);
-        if (!stop) return prev;
-        const acc = driverAccounts.find((d) => d.id === prev.driverId);
-        if (!acc) return prev;
-        const ctr = centerFor(acc.centerId);
-        const now = Date.now();
-        const nextSkipped = [...prev.skippedStopIds, stop.targetId];
-        const planWithCompleted: RoutePlan = {
-          ...prev.routePlan,
-          stops: prev.routePlan.stops.map((s) =>
-            s.id === stopId ? { ...s, status: 'completed' as const } : s,
-          ),
-        };
-        const nextPlan = buildServerRoutePlan({
-          previousPlan: planWithCompleted,
-          center: ctr,
-          driverId: acc.id,
-          stations: prev.stations,
-          bikes: prev.bikes,
-          load: prev.load,
-          origin: prev.gpsCoordinate ?? prev.lastQrLocation?.coordinate ?? ctr,
-          skippedIds: nextSkipped,
-          note: `${stop.targetName} 방문 완료 · 다음 추천 노선 갱신`,
-          now,
-        });
-        const nextFirst = getCurrentActiveStop(nextPlan);
-        return {
-          ...prev,
-          skippedStopIds: nextSkipped,
-          routePlan: nextPlan,
-          activeLocation: nextFirst
-            ? { type: nextFirst.targetType, id: nextFirst.targetId, source: 'manual' }
-            : prev.activeLocation,
-          alerts: [
-            {
-              id: 'alert-finish-' + now,
-              type: 'route_changed',
-              title: `${stop.targetName} 방문을 완료했어요`,
-              body: nextFirst
-                ? `다음 추천 방문지: ${nextFirst.targetName} (노선 v${nextPlan.version})`
-                : '남은 예정 방문지가 없습니다.',
-              timestamp: now,
-              read: false,
-              planVersion: nextPlan.version,
-            },
-            ...prev.alerts,
-          ],
-        };
+      const ctr = centerFor(acc.centerId);
+      const now = Date.now();
+      const nextSkipped = [...cur.skippedStopIds, target.targetId];
+      const planWithCompleted: RoutePlan = {
+        ...cur.routePlan,
+        stops: cur.routePlan.stops.map((s) =>
+          s.id === stopId ? { ...s, status: 'completed' as const } : s,
+        ),
+      };
+      const nextPlan = buildServerRoutePlan({
+        previousPlan: planWithCompleted,
+        center: ctr,
+        driverId: acc.id,
+        stations: cur.stations,
+        bikes: cur.bikes,
+        load: cur.load,
+        origin: cur.gpsCoordinate ?? cur.lastQrLocation?.coordinate ?? ctr,
+        skippedIds: nextSkipped,
+        note: `${target.targetName} 방문 완료 · 다음 추천 노선 갱신`,
+        now,
       });
-      return { ok: true as const };
+      const nextFirst = getCurrentActiveStop(nextPlan);
+
+      // 이전 방문 완료 충돌 해소 시 기사가 선택해 둔 현재 작업 위치(B)를 유지하고 유효성 확인
+      const shouldPreserve =
+        !!options?.preserveActiveLocation &&
+        !!cur.activeLocation &&
+        (cur.activeLocation.type !== target.targetType || cur.activeLocation.id !== target.targetId);
+
+      let preservedLocationValid: boolean | undefined;
+      let nextActiveLocation = nextFirst
+        ? { type: nextFirst.targetType, id: nextFirst.targetId, source: 'manual' as const }
+        : cur.activeLocation;
+
+      if (shouldPreserve && cur.activeLocation) {
+        const preservedLoc = cur.activeLocation;
+        const cancelledAtPreserved = nextPlan.stops.some(
+          (s) => s.targetType === preservedLoc.type && s.targetId === preservedLoc.id && s.status === 'cancelled',
+        );
+        const activeAtPreserved = nextPlan.stops.some(
+          (s) => s.targetType === preservedLoc.type && s.targetId === preservedLoc.id && isActiveStopStatus(s.status),
+        );
+        const exists =
+          preservedLoc.type === 'center'
+            ? preservedLoc.id === ctr.id
+            : cur.stations.some((s) => s.id === preservedLoc.id && s.centerId === ctr.id);
+        preservedLocationValid = exists && (!cancelledAtPreserved || activeAtPreserved);
+        nextActiveLocation = preservedLoc;
+      }
+
+      const nextState: WorkerState = {
+        ...cur,
+        skippedStopIds: nextSkipped,
+        routePlan: nextPlan,
+        activeLocation: nextActiveLocation,
+        alerts: [
+          {
+            id: 'alert-finish-' + now,
+            type: 'route_changed',
+            title: `${target.targetName} 방문을 완료했어요`,
+            body: nextFirst
+              ? `다음 추천 방문지: ${nextFirst.targetName} (노선 v${nextPlan.version})`
+              : '남은 예정 방문지가 없습니다.',
+            timestamp: now,
+            read: false,
+            planVersion: nextPlan.version,
+          },
+          ...cur.alerts,
+        ],
+      };
+      liveStateRef.current = nextState;
+      setState(nextState);
+      return {
+        ok: true as const,
+        preservedLocationValid,
+        nextStopName: nextFirst?.targetName,
+      };
     },
-    [state.routePlan?.stops, state.uncertainRequests.length],
+    [],
   );
 
   const markAlertRead = useCallback((alertId: string) => {
@@ -1336,11 +1704,22 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       const acc = driverAccounts.find((d) => d.id === prev.driverId);
       const ctr = centerFor(acc?.centerId ?? centers[0].id);
 
-      // F-FOP-10: 지자체 운영 종료 정리 (세션 비활성 + 예정 작업 취소 + 운송 중 적재 유지)
+      // F-FOP-10: 지자체 운영 종료 정리 (세션 비활성 + 예정 작업 취소 + 미확정 QR 미반영 정산 + 운송 중 적재 유지)
       if (kind === 'tenant_shutdown') {
-        return {
+        const pendingUuids = new Set(prev.uncertainRequests.map((r) => r.scanUuid));
+        const settledPendingCount = prev.uncertainRequests.length;
+        const next: WorkerState = {
           ...prev,
           session: prev.session ? { ...prev.session, active: false, endedAt: now } : null,
+          uncertainRequests: [],
+          logs:
+            pendingUuids.size > 0
+              ? prev.logs.map((l) =>
+                  pendingUuids.has(l.scanUuid) && l.status === 'processing'
+                    ? { ...l, status: 'failed' as const, note: '지자체 운영 종료로 미확정 요청 미반영 정산' }
+                    : l,
+                )
+              : prev.logs,
           routePlan: prev.routePlan
             ? {
                 ...prev.routePlan,
@@ -1358,13 +1737,15 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
               id: 'alert-shutdown-' + now,
               type: 'system',
               title: '지자체 운영 종료 · 세션 및 예정 작업 자동 취소',
-              body: `진행 중 세션이 종료되고 미완료 예정 작업이 일괄 취소되었습니다. 트럭 적재 자전거(${prev.load.normalBikes.length + prev.load.faultBikes.length}대) 상태는 유지됩니다.`,
+              body: `진행 중 세션이 종료되고 미완료 예정 작업이 일괄 취소되었습니다.${settledPendingCount > 0 ? ` 미확정 QR ${settledPendingCount}건도 미반영 정산되었습니다.` : ''} 트럭 적재 자전거(${prev.load.normalBikes.length + prev.load.faultBikes.length}대) 상태는 유지됩니다.`,
               timestamp: now,
               read: false,
             },
             ...prev.alerts,
           ],
         };
+        liveStateRef.current = next;
+        return next;
       }
 
       let nextStations = prev.stations;
@@ -1513,6 +1894,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
   const value: WorkerContextValue = {
     state,
     ready,
+    storageError,
     driver,
     center,
     centerStations,

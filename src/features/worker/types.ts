@@ -180,6 +180,9 @@ export type WorkLog = {
 export type UncertainQrRequest = {
   id: string;
   scanUuid: string;
+  driverId: string;
+  sessionId: string;
+  stopId?: string;
   bikeId: string;
   action: WorkAction;
   locationType: LocationType;

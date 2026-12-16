@@ -40,7 +40,13 @@ export function StationDetailScreen({ id }: { id?: string }) {
   }
 
   const evalInfo = evaluateStation(station);
-  const stop = state.routePlan?.stops.find((s) => s.targetType === 'station' && s.targetId === station.id);
+  const stop =
+    state.routePlan?.stops.find(
+      (s) => s.targetType === 'station' && s.targetId === station.id && isActiveStopStatus(s.status),
+    ) ??
+    [...(state.routePlan?.stops ?? [])]
+      .reverse()
+      .find((s) => s.targetType === 'station' && s.targetId === station.id);
   const faultList = state.bikes.filter(
     (b) => b.locationType === 'station' && b.locationId === station.id && b.status === 'fault',
   );
@@ -68,12 +74,14 @@ export function StationDetailScreen({ id }: { id?: string }) {
 
   function handleSubmitNotFound() {
     if (!stop) return;
-    const targetBike = notFoundBikeId.trim() || notFoundCandidates[0] || '';
-    if (!targetBike) {
-      setNotFoundFeedback({ ok: false, text: '현장에서 찾지 못한 대상 자전거를 선택해 주세요.' });
+    const candidate = notFoundCandidates.includes(notFoundBikeId)
+      ? notFoundBikeId
+      : (notFoundCandidates[0] ?? '');
+    if (!candidate) {
+      setNotFoundFeedback({ ok: false, text: '현재 방문의 고장·신고 회수 대상 자전거만 미발견 보고할 수 있어요.' });
       return;
     }
-    const res = reportNotFound(stop.id, targetBike, notFoundMemo);
+    const res = reportNotFound(stop.id, candidate, notFoundMemo);
     if (!res.ok) {
       setNotFoundFeedback({ ok: false, text: res.reason });
       return;

@@ -346,10 +346,10 @@ export function createInitialBikes(baseTime = now): BikeRecord[] {
   });
   add(4, 'normal', 'center', 'center-c', { rentalStatus: 'undeployed' });
 
-  // F-FOP-07 A1 체험: 신규·정비 완료 미배치 자전거 (최초 거치 테스트용)
+  // F-FOP-07 A1 체험: 신규·정비 완료 미배치 자전거 (자동 순번과 충돌 없는 별도 ID 대역)
   list.push(
     {
-      id: 'MDT-1050',
+      id: 'MDT-9001',
       tenantId: '001',
       status: 'normal',
       rentalStatus: 'undeployed',
@@ -358,7 +358,7 @@ export function createInitialBikes(baseTime = now): BikeRecord[] {
       locationId: 'center-a',
     },
     {
-      id: 'MDT-1051',
+      id: 'MDT-9002',
       tenantId: '001',
       status: 'normal',
       rentalStatus: 'undeployed',
@@ -368,7 +368,7 @@ export function createInitialBikes(baseTime = now): BikeRecord[] {
     },
     // F-FOP-07 E1 체험: 대여 중 스캔 차단 테스트용
     {
-      id: 'MDT-1099',
+      id: 'MDT-9099',
       tenantId: '001',
       status: 'normal',
       rentalStatus: 'renting',
