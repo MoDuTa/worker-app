@@ -1,7 +1,7 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
 import { StyleSheet, TouchableOpacity, View } from 'react-native';
-import { remainingCapacity, totalLoad } from './engine';
+import { getCurrentActiveStop, isActiveStopStatus, remainingCapacity, totalLoad } from './engine';
 import { extractStopBadges } from './route';
 import { openWorkerScreen, useClock, useWorker } from './session';
 import { MAX_TRUCK_CAPACITY, type RouteStop } from './types';
@@ -40,23 +40,26 @@ export function HomeTabScreen() {
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
   const todayLogs = state.logs.filter(
-    (log) => log.status === 'success' && log.driverId === (driver?.id ?? '') && log.timestamp >= startOfDay.getTime(),
+    (log) => log.status === 'confirmed' && log.driverId === (driver?.id ?? '') && log.timestamp >= startOfDay.getTime(),
   );
   const todayStats = {
     normalPickup: todayLogs.filter((l) => l.action === 'normal_pickup' || l.action === 'center_load_normal').length,
-    normalDeploy: todayLogs.filter((l) => l.action === 'normal_deploy').length,
-    faultPickup: todayLogs.filter((l) => l.action === 'fault_pickup').length,
+    normalDeploy: todayLogs.filter((l) => l.action === 'normal_deploy' || l.action === 'initial_dock').length,
+    faultPickup: todayLogs.filter((l) => l.action === 'fault_pickup' || l.action === 'fault_found').length,
     centerReturn: todayLogs.filter((l) => l.action === 'center_unload_fault' || l.action === 'center_unload_normal').length,
   };
 
   const latestUnread = state.alerts.find((a) => !a.read);
-  const remainingStops = (state.routePlan?.stops ?? []).filter((s) => s.status !== 'completed');
-  const nextStop = remainingStops[0];
+  const remainingStops = (state.routePlan?.stops ?? []).filter((s) => isActiveStopStatus(s.status));
+  const nextStop = getCurrentActiveStop(state.routePlan);
 
   function handleSessionToggle() {
     setSessionError('');
     if (!active) {
-      startWorkSession();
+      const res = startWorkSession();
+      if (!res.ok) {
+        setSessionError(res.reason);
+      }
       return;
     }
     const res = endWorkSession();
@@ -131,6 +134,18 @@ export function HomeTabScreen() {
             {latestUnread.title}
           </Copy>
         </TouchableOpacity>
+      ) : null}
+
+      {state.isOffline ? (
+        <Surface style={styles.uncertainBanner}>
+          <View style={styles.rowBetween}>
+            <Chip tone="red">네트워크 오프라인</Chip>
+            <TouchableOpacity activeOpacity={0.75} onPress={() => router.navigate('/(tabs)/qr')}>
+              <Copy style={styles.dangerLink}>상태 확인 ›</Copy>
+            </TouchableOpacity>
+          </View>
+          <Copy style={styles.offlineHint}>오프라인 상태에서는 QR 작업 처리와 동선 갱신이 제한됩니다.</Copy>
+        </Surface>
       ) : null}
 
       {state.uncertainRequests.length > 0 ? (
@@ -241,9 +256,11 @@ export function HomeTabScreen() {
           <View style={styles.rowBetween}>
             <View style={styles.chipRow}>
               <Chip tone="green">
-                {nextStop.targetType === 'center' ? '종점 · 센터' : '1번 정류장'}
+                {nextStop.targetType === 'center' ? '종점 · 센터' : nextStop.status === 'in_progress' ? '작업 중' : '1번 정류장'}
               </Chip>
               {nextStop.urgent ? <Chip tone="red">우선</Chip> : null}
+              {nextStop.isImminentArrival ? <Chip tone="blue">500m 도착 임박</Chip> : null}
+              {nextStop.linkedReports?.length ? <Chip tone="amber">신고 {nextStop.linkedReports.length}건</Chip> : null}
             </View>
             <Copy style={styles.nextEta}>약 {nextStop.etaMinutes}분 · {nextStop.distanceKm}km</Copy>
           </View>
@@ -369,6 +386,7 @@ const styles = StyleSheet.create({
   alertBannerAmber: { backgroundColor: color.amberBg, borderColor: '#F0D89A' },
   alertTitle: { ...type.label, color: color.ink },
   uncertainBanner: { backgroundColor: color.dangerBg, borderColor: '#E9B8BE', paddingVertical: 11 },
+  offlineHint: { ...type.caption, color: color.ink },
   dangerLink: { ...type.label, fontSize: 13, color: color.danger },
   hero: {
     backgroundColor: color.accent,

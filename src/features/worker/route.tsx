@@ -1,22 +1,11 @@
 import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
-import { Linking, Platform, StyleSheet, TouchableOpacity, View } from 'react-native';
-import { buildServerRoutePlan, totalLoad } from './engine';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { buildServerRoutePlan, getCurrentActiveStop, isActiveStopStatus, totalLoad } from './engine';
 import { openWorkerScreen, useWorker } from './session';
 import { MAX_TRUCK_CAPACITY, type RouteStop, type Station } from './types';
 import { type } from './typography';
 import { Button, Chip, color, Copy, Icon, Page } from './ui';
-
-function openDirections(name: string, latitude: number, longitude: number) {
-  const encoded = encodeURIComponent(name);
-  const url =
-    Platform.OS === 'ios'
-      ? `http://maps.apple.com/?daddr=${latitude},${longitude}&q=${encoded}`
-      : Platform.OS === 'android'
-        ? `geo:${latitude},${longitude}?q=${latitude},${longitude}(${encoded})`
-        : `https://www.openstreetmap.org/directions?to=${latitude}%2C${longitude}`;
-  void Linking.openURL(url).catch(() => undefined);
-}
 
 export type QuantityBadgeItem = {
   key: string;
@@ -110,6 +99,7 @@ export function RouteTabScreen() {
       center,
       driverId: driver?.id ?? 'driver-01',
       stations: state.stations,
+      bikes: state.bikes,
       load: state.load,
       origin: state.gpsCoordinate ?? state.lastQrLocation?.coordinate ?? center,
       skippedIds: state.skippedStopIds,
@@ -117,6 +107,7 @@ export function RouteTabScreen() {
   }, [
     center,
     driver?.id,
+    state.bikes,
     state.gpsCoordinate,
     state.lastQrLocation?.coordinate,
     state.load,
@@ -126,8 +117,9 @@ export function RouteTabScreen() {
   ]);
 
   const stops = plan.stops;
-  const activeStops = stops.filter((s) => s.status !== 'completed');
-  const currentStopId = activeStops[0]?.id;
+  const activeStops = stops.filter((s) => isActiveStopStatus(s.status));
+  const currentStop = getCurrentActiveStop(plan);
+  const currentStopId = currentStop?.id;
   const totalEta = activeStops.reduce((sum, s) => sum + s.etaMinutes, 0);
 
   const currentNormal = state.load.normalBikes.length;
@@ -139,8 +131,8 @@ export function RouteTabScreen() {
     let simNormal = currentNormal;
     let simFault = currentFault;
     for (const stop of stops) {
-      if (stop.status === 'completed') {
-        map.set(stop.id, { normal: currentNormal, fault: currentFault });
+      if (!isActiveStopStatus(stop.status)) {
+        map.set(stop.id, { normal: simNormal, fault: simFault });
         continue;
       }
       const remPickup = Math.max(0, stop.recommended.normalPickup - stop.actual.normalPickup);
@@ -163,7 +155,7 @@ export function RouteTabScreen() {
 
   function openStopDetail(stop: RouteStop) {
     if (stop.targetType === 'center') {
-      openDirections(center.name, center.latitude, center.longitude);
+      openWorkerScreen('center');
       return;
     }
     openWorkerScreen('station', { id: stop.targetId });
@@ -225,7 +217,11 @@ export function RouteTabScreen() {
           <TouchableOpacity
             activeOpacity={0.78}
             accessibilityRole="button"
-            onPress={startWorkSession}
+            onPress={() => {
+              setNotice('');
+              const res = startWorkSession();
+              if (!res.ok) setNotice(res.reason);
+            }}
             style={styles.startPill}>
             <Copy style={styles.startPillText}>업무 시작</Copy>
           </TouchableOpacity>
@@ -242,6 +238,9 @@ export function RouteTabScreen() {
       <View style={styles.routeDiagram}>
         {stops.map((stop, index) => {
           const isCompleted = stop.status === 'completed';
+          const isSkipped = stop.status === 'skipped';
+          const isCancelled = stop.status === 'cancelled';
+          const isTerminal = isCompleted || isSkipped || isCancelled;
           const isCurrent = stop.id === currentStopId;
           const isCenter = stop.targetType === 'center';
           const isFirst = index === 0;
@@ -251,24 +250,50 @@ export function RouteTabScreen() {
           const projected = projectedByStop.get(stop.id);
           const projectedTotal = projected ? projected.normal + projected.fault : currentTotal;
 
-          const topRailDone = isCompleted || isCurrent;
-          const bottomRailDone = isCompleted;
+          const topRailDone = isTerminal || isCurrent;
+          const bottomRailDone = isTerminal;
 
-          // Completed stop: slim 1-line compact row
-          if (isCompleted) {
-            const doneSummary = badges.map((b) => `${b.label} ${b.countText}`).join(' · ');
+          // Completed / Skipped / Cancelled stop: slim 1-line compact row
+          if (isTerminal) {
+            const doneSummary = isCompleted
+              ? badges.map((b) => `${b.label} ${b.countText}`).join(' · ') || '방문 완료'
+              : isSkipped
+                ? `건너뜀${stop.skipReason ? ` · ${stop.skipReason}` : ''}`
+                : `자동 취소${stop.cancelReason ? ` · ${stop.cancelReason}` : ''}`;
             return (
               <View key={stop.id} style={styles.doneRow}>
                 <View style={styles.railCol}>
                   <View style={[styles.railSegment, styles.railDoneTop, isFirst && { opacity: 0 }]} />
-                  <View style={[styles.stopNode, styles.stopNodeDone]}>
-                    <Icon name="check" size={13} tint={color.white} />
+                  <View
+                    style={[
+                      styles.stopNode,
+                      isCompleted
+                        ? styles.stopNodeDone
+                        : isSkipped
+                          ? styles.stopNodeSkipped
+                          : styles.stopNodeCancelled,
+                    ]}>
+                    {isCompleted ? (
+                      <Icon name="check" size={13} tint={color.white} />
+                    ) : (
+                      <Copy style={styles.stopNodeTerminalText}>{isSkipped ? '건' : '취'}</Copy>
+                    )}
                   </View>
                   {!isLast ? <View style={[styles.railSegment, styles.railDone, { flex: 1 }]} /> : <View style={{ flex: 1 }} />}
                 </View>
                 <View style={styles.doneContent}>
-                  <Copy style={styles.doneName}>{stop.targetName}</Copy>
-                  <Copy style={styles.doneSummary}>{doneSummary ? `${doneSummary} 완료` : '방문 완료'}</Copy>
+                  <Copy style={styles.doneName} numberOfLines={1}>
+                    {stop.targetName}
+                  </Copy>
+                  <Copy
+                    style={[
+                      styles.doneSummary,
+                      isCancelled && { color: color.danger },
+                      isSkipped && { color: color.amber },
+                    ]}
+                    numberOfLines={1}>
+                    {doneSummary}
+                  </Copy>
                 </View>
               </View>
             );
@@ -326,9 +351,13 @@ export function RouteTabScreen() {
                   <View style={styles.cardTopRow}>
                     <View style={styles.titleRow}>
                       <Copy style={styles.stopName}>{stop.targetName}</Copy>
-                      {isCurrent ? <Chip tone="green">현재</Chip> : null}
+                      {isCurrent ? (
+                        <Chip tone="green">{stop.status === 'in_progress' ? '작업 중' : '현재'}</Chip>
+                      ) : null}
                       {!isCurrent && isCenter ? <Chip tone="blue">종점</Chip> : null}
                       {stop.urgent && !isCurrent ? <Chip tone="red">우선</Chip> : null}
+                      {stop.isImminentArrival ? <Chip tone="blue">500m 임박</Chip> : null}
+                      {stop.linkedReports?.length ? <Chip tone="amber">신고 {stop.linkedReports.length}건</Chip> : null}
                     </View>
                     <View style={styles.etaCluster}>
                       <Copy style={styles.etaText}>{stop.etaMinutes}분</Copy>
@@ -376,8 +405,10 @@ export function RouteTabScreen() {
                   {/* One Concise Meta Line */}
                   <Copy style={styles.metaLine}>
                     {station
-                      ? `재고 ${station.normalBikes}대 (적정 ${station.forecast.min}~${station.forecast.max}) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
-                      : `고장 자전거 정비 구역 하차 → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`}
+                      ? station.forecast.stale
+                        ? `재고 ${station.normalBikes}대 (예측 미수신) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
+                        : `재고 ${station.normalBikes}대 (적정 ${station.forecast.min}~${station.forecast.max}) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
+                      : `소속 센터 하차·상차 구역 → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`}
                   </Copy>
                 </TouchableOpacity>
 
@@ -391,7 +422,7 @@ export function RouteTabScreen() {
                       style={styles.flexBtn}
                       onPress={() => handleOpenQr(stop)}
                     />
-                    {sessionActive ? (
+                    {sessionActive && stop.status === 'in_progress' ? (
                       <Button
                         title="방문 완료"
                         icon="check"
@@ -399,6 +430,14 @@ export function RouteTabScreen() {
                         compact
                         style={styles.flexBtn}
                         onPress={() => handleFinishStop(stop)}
+                      />
+                    ) : sessionActive && stop.targetType === 'station' ? (
+                      <Button
+                        title="상세 · 건너뛰기"
+                        secondary
+                        compact
+                        style={styles.flexBtn}
+                        onPress={() => openStopDetail(stop)}
                       />
                     ) : null}
                   </View>
@@ -410,7 +449,7 @@ export function RouteTabScreen() {
       </View>
 
       <Copy style={styles.footerHint}>
-        예정 정류장을 누르면 대여소 상세·길 안내·건너뛰기를 사용할 수 있어요.
+        정류장을 누르면 대여소 상세·신고 정보·건너뛰기(사유 입력)를 사용할 수 있어요.
       </Copy>
     </Page>
   );
@@ -487,8 +526,8 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
-  doneName: { ...type.label, color: color.muted },
-  doneSummary: { ...type.caption, fontSize: 12, color: color.muted },
+  doneName: { ...type.label, color: color.muted, flexShrink: 1 },
+  doneSummary: { ...type.caption, fontSize: 12, color: color.muted, flexShrink: 1, textAlign: 'right' },
 
   stopRow: { flexDirection: 'row', alignItems: 'stretch' },
   stopNodeOuter: {
@@ -510,6 +549,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   stopNodeDone: { backgroundColor: color.accent, borderColor: color.accent },
+  stopNodeSkipped: { backgroundColor: color.amberBg, borderColor: color.amber },
+  stopNodeCancelled: { backgroundColor: color.dangerBg, borderColor: color.danger },
+  stopNodeTerminalText: { ...type.label, fontSize: 11, lineHeight: 14, color: color.ink },
   stopNodeCurrent: { backgroundColor: color.accent, borderColor: color.accent },
   stopNodeCenter: { backgroundColor: color.ink, borderColor: color.ink },
   stopNodeText: { ...type.label, fontSize: 12, lineHeight: 15, color: color.accent, fontVariant: ['tabular-nums'] },

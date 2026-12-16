@@ -1,6 +1,7 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import type { ComponentType } from 'react';
 import {
+  CenterDetailScreen,
   DriverProfileScreen,
   NotificationsScreen,
   StationDetailScreen,
@@ -19,6 +20,7 @@ function LoginWrapper() {
 const routes: Record<WorkerScreen, { title: string; component: ComponentType<{ id?: string }> }> = {
   login: { title: '기사 로그인', component: LoginWrapper },
   station: { title: '대여소 상세', component: StationDetailScreen },
+  center: { title: '소속 센터', component: CenterDetailScreen },
   search: { title: '대여소 검색', component: StationSearchScreen },
   notifications: { title: '동선 변경 · 알림', component: NotificationsScreen },
   log: { title: '작업 기록 상세', component: WorkLogDetailScreen },
