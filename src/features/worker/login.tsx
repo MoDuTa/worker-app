@@ -14,6 +14,7 @@ export function DriverLoginScreen({ onDone }: { onDone?: () => void }) {
   const [password, setPassword] = useState('1234');
   const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState('');
+  const [showDemoAccounts, setShowDemoAccounts] = useState(false);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
   const [requestingLocation, setRequestingLocation] = useState(false);
@@ -161,37 +162,6 @@ export function DriverLoginScreen({ onDone }: { onDone?: () => void }) {
         </View>
       </View>
 
-      <Card>
-        <Chip>체험 기사 계정 선택</Chip>
-        <TextLine kind="muted">센터별 담당 권역과 추천 동선을 바로 확인할 수 있어요. (비밀번호: 1234)</TextLine>
-        <View style={styles.accountPills}>
-          {driverAccounts.map((acc) => {
-            const ctr = centerFor(acc.centerId);
-            const selected = loginId.trim().toLowerCase() === acc.loginId;
-            return (
-              <TouchableOpacity
-                key={acc.id}
-                activeOpacity={0.78}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                onPress={() => {
-                  setLoginId(acc.loginId);
-                  setPassword(acc.password);
-                  setError('');
-                }}
-                style={[styles.accountChip, selected && styles.accountChipActive]}>
-                <Copy style={[styles.accountChipName, selected && styles.accountChipNameActive]}>
-                  {acc.name} · {ctr.code}
-                </Copy>
-                <Copy style={[styles.accountChipMeta, selected && styles.accountChipMetaActive]}>
-                  {ctr.regions.join('·')} ({acc.loginId})
-                </Copy>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </Card>
-
       <Field
         label="기사 계정"
         placeholder="예: driver01"
@@ -240,6 +210,49 @@ export function DriverLoginScreen({ onDone }: { onDone?: () => void }) {
       ) : null}
 
       <Button title="기사 로그인" icon="lock" onPress={handleLogin} />
+
+      {/* Subtle collapsible demo account picker at bottom */}
+      <TouchableOpacity
+        activeOpacity={0.75}
+        accessibilityRole="button"
+        onPress={() => setShowDemoAccounts((v) => !v)}
+        style={styles.demoToggle}>
+        <Copy style={styles.demoToggleText}>
+          {showDemoAccounts ? '체험 계정 선택 닫기 ▴' : '체험 계정으로 빠르게 입력 ▾'}
+        </Copy>
+      </TouchableOpacity>
+
+      {showDemoAccounts ? (
+        <Card>
+          <TextLine kind="muted">테스트용 기사 계정을 선택해 자동 입력할 수 있어요. (비밀번호: 1234)</TextLine>
+          <View style={styles.accountPills}>
+            {driverAccounts.map((acc) => {
+              const ctr = centerFor(acc.centerId);
+              const selected = loginId.trim().toLowerCase() === acc.loginId;
+              return (
+                <TouchableOpacity
+                  key={acc.id}
+                  activeOpacity={0.78}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    setLoginId(acc.loginId);
+                    setPassword(acc.password);
+                    setError('');
+                  }}
+                  style={[styles.accountChip, selected && styles.accountChipActive]}>
+                  <Copy style={[styles.accountChipName, selected && styles.accountChipNameActive]}>
+                    {acc.name} · {ctr.code}
+                  </Copy>
+                  <Copy style={[styles.accountChipMeta, selected && styles.accountChipMetaActive]}>
+                    {ctr.regions.join('·')} ({acc.loginId})
+                  </Copy>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </Card>
+      ) : null}
     </Page>
   );
 }
@@ -298,4 +311,6 @@ const styles = StyleSheet.create({
   permissionTitle: { ...type.label, color: color.ink },
   permissionDesc: { ...type.caption, color: color.muted },
   divider: { height: StyleSheet.hairlineWidth, backgroundColor: color.line },
+  demoToggle: { alignSelf: 'center', paddingVertical: 8, paddingHorizontal: 12 },
+  demoToggleText: { ...type.caption, color: color.muted },
 });

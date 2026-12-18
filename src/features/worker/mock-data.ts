@@ -90,7 +90,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 40,
       normalBikes: 32,
       faultBikes: 0,
-      forecast: { min: 10, max: 20, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 10, target: 15, max: 20, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     {
       id: 'st-ttukseom',
@@ -104,7 +104,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 35,
       normalBikes: 3,
       faultBikes: 0,
-      forecast: { min: 15, max: 25, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 15, target: 20, max: 25, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     {
       id: 'st-seongsu',
@@ -118,7 +118,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 30,
       normalBikes: 6,
       faultBikes: 3,
-      forecast: { min: 10, max: 18, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 10, target: 14, max: 18, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     {
       id: 'st-wangsimni',
@@ -132,7 +132,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 28,
       normalBikes: 12,
       faultBikes: 0,
-      forecast: { min: 8, max: 15, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 8, target: 12, max: 15, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     {
       id: 'st-hanyang',
@@ -146,7 +146,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 25,
       normalBikes: 19,
       faultBikes: 1,
-      forecast: { min: 8, max: 16, updatedAt: baseTime - 9 * hour, windowLabel: '예측 미수신', stale: true },
+      forecast: { min: 8, target: 12, max: 16, updatedAt: baseTime - 9 * hour, windowLabel: '예측 미수신', stale: true },
     },
     {
       id: 'st-oksu',
@@ -160,7 +160,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 24,
       normalBikes: 4,
       faultBikes: 0,
-      forecast: { min: 10, max: 18, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 10, target: 14, max: 18, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     // Center B
     {
@@ -203,7 +203,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 26,
       normalBikes: 5,
       faultBikes: 0,
-      forecast: { min: 10, max: 18, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 10, target: 14, max: 18, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     // Center C
     {
@@ -218,7 +218,7 @@ export function createInitialStations(baseTime = now): Station[] {
       capacity: 35,
       normalBikes: 27,
       faultBikes: 0,
-      forecast: { min: 10, max: 18, updatedAt: baseTime - 600_000, windowLabel: '08:00~16:00' },
+      forecast: { min: 10, target: 14, max: 18, updatedAt: baseTime - 600_000, windowLabel: '10:00~12:00' },
     },
     {
       id: 'st-hoegi',

@@ -2,6 +2,7 @@ import { router, Stack, useLocalSearchParams } from 'expo-router';
 import type { ComponentType } from 'react';
 import {
   CenterDetailScreen,
+  DevToolsScreen,
   DriverProfileScreen,
   NotificationsScreen,
   StationDetailScreen,
@@ -25,11 +26,12 @@ const routes: Record<WorkerScreen, { title: string; component: ComponentType<{ i
   notifications: { title: '동선 변경 · 알림', component: NotificationsScreen },
   log: { title: '작업 기록 상세', component: WorkLogDetailScreen },
   profile: { title: '내 정보', component: DriverProfileScreen },
+  devtools: { title: '개발자 테스트 도구', component: DevToolsScreen },
 };
 
 export default function WorkerRoute() {
   const { screen, id } = useLocalSearchParams<{ screen: string; id?: string }>();
-  const { ready } = useWorker();
+  const { ready, driver, state } = useWorker();
   const route =
     screen && Object.prototype.hasOwnProperty.call(routes, screen)
       ? routes[screen as WorkerScreen]
@@ -43,17 +45,19 @@ export default function WorkerRoute() {
     );
   }
 
-  const Component = route.component;
+  const requiresAuth = screen !== 'login';
+  const unauthenticated = requiresAuth && (!driver || !state.onboardingCompleted);
+  const Component = unauthenticated ? LoginWrapper : route.component;
 
   return (
     <>
-      <Stack.Screen options={{ title: route.title }} />
+      <Stack.Screen options={{ title: unauthenticated ? '기사 로그인' : route.title }} />
       {!ready ? (
         <Page title="정보를 불러오는 중">
           <TextLine kind="muted">잠시만 기다려 주세요.</TextLine>
         </Page>
       ) : (
-        <Component key={`${screen}:${id ?? ''}`} id={id} />
+        <Component key={`${unauthenticated ? 'login' : screen}:${id ?? ''}`} id={id} />
       )}
     </>
   );

@@ -2,7 +2,7 @@ import { useCameraPermissions } from 'expo-camera';
 import { getForegroundPermissionsAsync, requestForegroundPermissionsAsync } from 'expo-location';
 import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { Platform, Pressable, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Switch, TouchableOpacity, View } from 'react-native';
 import {
   evaluateStation,
   formatActionLabel,
@@ -51,15 +51,11 @@ export function StationDetailScreen({ id }: { id?: string }) {
     (b) => b.locationType === 'station' && b.locationId === station.id && b.status === 'fault',
   );
   const canSkip = !!stop && (stop.status === 'pending' || stop.status === 'arrived');
-  const canReportNotFound =
-    !!state.session?.active &&
-    !!stop &&
-    isActiveStopStatus(stop.status) &&
-    stop.recommended.faultPickup > 0 &&
-    stop.actual.faultPickup === 0;
   const notFoundCandidates = Array.from(
     new Set([...(stop?.linkedReports ?? []).map((r) => r.bikeId), ...faultList.map((b) => b.id)]),
-  );
+  ).filter((bikeId) => !state.load.faultBikes.includes(bikeId) && !state.load.normalBikes.includes(bikeId));
+  const canReportNotFound =
+    !!state.session?.active && !!stop && isActiveStopStatus(stop.status) && notFoundCandidates.length > 0;
 
   function handleConfirmSkip() {
     if (!station) return;
@@ -119,7 +115,9 @@ export function StationDetailScreen({ id }: { id?: string }) {
           value={
             station.forecast.stale
               ? '예측 미수신'
-              : `${station.forecast.min}~${station.forecast.max}대 (${station.forecast.windowLabel})`
+              : station.forecast.target != null
+                ? `최소 ${station.forecast.min} · 적정 ${station.forecast.target} · 최대 ${station.forecast.max}대 (${station.forecast.windowLabel})`
+                : `${station.forecast.min}~${station.forecast.max}대 (${station.forecast.windowLabel})`
           }
         />
         <InfoRow label="대여소 수용량" value={`${station.normalBikes + station.faultBikes} / ${station.capacity}대`} />
@@ -182,7 +180,7 @@ export function StationDetailScreen({ id }: { id?: string }) {
       {canReportNotFound ? (
         <Surface>
           <Button
-            title={showNotFoundForm ? '현장 미발견 보고 닫기' : '현장 미발견 보고 (회수 전)'}
+            title={showNotFoundForm ? '현장 미발견 보고 닫기' : '자전거별 현장 미발견 보고'}
             secondary
             danger
             compact
@@ -191,7 +189,7 @@ export function StationDetailScreen({ id }: { id?: string }) {
           {showNotFoundForm ? (
             <View style={styles.inlineForm}>
               <TextLine kind="muted">
-                고장·신고 자전거를 현장에서 찾지 못한 경우 사유(5~300자)를 남겨 미발견 보고를 제출할 수 있어요.
+                회수 대상 자전거를 현장에서 찾지 못한 경우 사유(5~300자)를 남기면 즉시 장기 미회수로 반영됩니다. 같은 대여소의 다른 작업은 계속 진행할 수 있어요.
               </TextLine>
               {notFoundCandidates.length > 0 ? (
                 <View style={styles.chipRow}>
@@ -241,7 +239,9 @@ export function StationDetailScreen({ id }: { id?: string }) {
           />
           {showSkipForm ? (
             <View style={styles.inlineForm}>
-              <TextLine kind="muted">건너뛰기 사유를 입력하면 예약이 해제되고 추천 동선이 즉시 재계산됩니다.</TextLine>
+              <TextLine kind="muted">
+                건너뛰기 사유를 입력하면 30분간 재할당에서 제외되고 다른 기사에게 우선 재배정됩니다.
+              </TextLine>
               <View style={styles.chipRow}>
                 {QUICK_SKIP_REASONS.map((preset) => (
                   <Pressable
@@ -381,52 +381,12 @@ export function StationSearchScreen() {
 }
 
 export function NotificationsScreen() {
-  const { state, markAlertRead, markAllAlertsRead, triggerDynamicEvent } = useWorker();
+  const { state, markAlertRead, markAllAlertsRead } = useWorker();
 
   return (
     <Page
       title="동선 변경 · 긴급 알림"
       subtitle="실시간 시민 대여·반납 및 고장 신고에 따른 동선 변경 내역을 확인합니다.">
-      {/* Dynamic Re-optimization Event Simulator (PDF Page 6 & 10) */}
-      <Surface>
-        <Chip tone="blue">실시간 재최적화 체험 (수용 테스트)</Chip>
-        <TextLine kind="muted">
-          백엔드 이벤트 발생 시 기사 앱의 동선 갱신과 알림 동작을 바로 확인할 수 있어요.
-        </TextLine>
-        <View style={styles.simButtons}>
-          <Button
-            title="대규모 시민 반납 (배치 취소·재평가)"
-            icon="bolt"
-            secondary
-            compact
-            onPress={() => triggerDynamicEvent('citizen_return_surge')}
-          />
-          <Button
-            title="긴급 고장 자전거 2대 신고 접수"
-            icon="help"
-            secondary
-            danger
-            compact
-            onPress={() => triggerDynamicEvent('urgent_fault_report')}
-          />
-          <Button
-            title="AI 적정 재고 예측 최신화"
-            icon="clock"
-            secondary
-            compact
-            onPress={() => triggerDynamicEvent('ai_forecast_update')}
-          />
-          <Button
-            title="지자체 운영 종료 정리 (F-FOP-10)"
-            icon="lock"
-            secondary
-            danger
-            compact
-            onPress={() => triggerDynamicEvent('tenant_shutdown')}
-          />
-        </View>
-      </Surface>
-
       {state.alerts.some((a) => !a.read) ? (
         <Button title="모든 알림 읽음 처리" secondary compact onPress={markAllAlertsRead} />
       ) : null}
@@ -509,10 +469,9 @@ export function WorkLogDetailScreen({ id }: { id?: string }) {
 }
 
 export function DriverProfileScreen() {
-  const { state, driver, center, logout, resetDemoData } = useWorker();
+  const { state, driver, center, logout } = useWorker();
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
@@ -592,7 +551,7 @@ export function DriverProfileScreen() {
       </Card>
 
       <Card>
-        <TextLine kind="heading">계정 및 체험 데이터</TextLine>
+        <TextLine kind="heading">계정</TextLine>
         <Button
           title="로그아웃"
           secondary
@@ -601,6 +560,116 @@ export function DriverProfileScreen() {
             router.dismissTo('/');
           }}
         />
+      </Card>
+
+      <Card>
+        <MenuRow
+          variant="list"
+          title="개발자 테스트 도구"
+          detail="백엔드 연동 전 시뮬레이션 · 체험 데이터 초기화"
+          icon="bolt"
+          onPress={() => openWorkerScreen('devtools')}
+        />
+      </Card>
+    </Page>
+  );
+}
+
+export function DevToolsScreen() {
+  const {
+    state,
+    toggleSimulateUncertainQr,
+    toggleOfflineMode,
+    toggleTenantShutdownNotice,
+    triggerDynamicEvent,
+    resetDemoData,
+  } = useWorker();
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  return (
+    <Page
+      title="개발자 테스트 도구"
+      subtitle="Java 백엔드 연동 전 QA·시연용 시뮬레이션 도구입니다. 본 화면에서는 숨겨져 있습니다.">
+      <Surface>
+        <TextLine kind="heading">네트워크 · 안내 시뮬레이션</TextLine>
+        <View style={styles.switchRow}>
+          <View style={styles.switchCopy}>
+            <Copy style={styles.switchTitle}>네트워크 응답 불명확 시뮬레이션</Copy>
+            <Copy style={styles.switchDesc}>QR 스캔 후 처리 중 선저장 및 재조회 흐름(F-FOP-11)을 검증합니다.</Copy>
+          </View>
+          <Switch
+            accessibilityLabel="네트워크 응답 불명확 시뮬레이션"
+            value={state.simulateUncertainQr}
+            onValueChange={toggleSimulateUncertainQr}
+            trackColor={{ false: color.line, true: color.danger }}
+          />
+        </View>
+        <View style={styles.divider} />
+        <View style={styles.switchRow}>
+          <View style={styles.switchCopy}>
+            <Copy style={styles.switchTitle}>오프라인 단절 시뮬레이션</Copy>
+            <Copy style={styles.switchDesc}>오프라인 시 QR 스캔 차단 및 경고 배너(S1 E1)를 검증합니다.</Copy>
+          </View>
+          <Switch
+            accessibilityLabel="오프라인 단절 시뮬레이션"
+            value={state.isOffline}
+            onValueChange={toggleOfflineMode}
+            trackColor={{ false: color.line, true: color.danger }}
+          />
+        </View>
+        <View style={styles.divider} />
+        <View style={styles.switchRow}>
+          <View style={styles.switchCopy}>
+            <Copy style={styles.switchTitle}>지자체 운영 종료 예정 안내 배너</Copy>
+            <Copy style={styles.switchDesc}>종료 예정 등록 시 홈 화면 하차·입고 유도 배너(F-FOP-05)를 표시합니다.</Copy>
+          </View>
+          <Switch
+            accessibilityLabel="지자체 운영 종료 예정 안내 배너"
+            value={!!state.tenantShutdownNotice}
+            onValueChange={toggleTenantShutdownNotice}
+            trackColor={{ false: color.line, true: color.amber }}
+          />
+        </View>
+      </Surface>
+
+      <Surface>
+        <TextLine kind="heading">백엔드 이벤트 시뮬레이션</TextLine>
+        <View style={styles.simButtons}>
+          <Button
+            title="대규모 시민 반납 (목적지 취소·재배정)"
+            icon="bolt"
+            secondary
+            compact
+            onPress={() => triggerDynamicEvent('citizen_return_surge')}
+          />
+          <Button
+            title="긴급 고장 자전거 2대 신고 접수"
+            icon="help"
+            secondary
+            danger
+            compact
+            onPress={() => triggerDynamicEvent('urgent_fault_report')}
+          />
+          <Button
+            title="AI 2시간 적정 재고 예측 최신화"
+            icon="clock"
+            secondary
+            compact
+            onPress={() => triggerDynamicEvent('ai_forecast_update')}
+          />
+          <Button
+            title="지자체 운영 종료 적용 확정 (F-FOP-10)"
+            icon="lock"
+            secondary
+            danger
+            compact
+            onPress={() => triggerDynamicEvent('tenant_shutdown')}
+          />
+        </View>
+      </Surface>
+
+      <Card>
+        <TextLine kind="heading">체험 데이터</TextLine>
         <Button
           title={confirmReset ? '초기화 한 번 더 눌러 확인' : '체험 데이터 초기화'}
           secondary
@@ -663,4 +732,9 @@ const styles = StyleSheet.create({
   },
   identity: { flex: 1, minWidth: 0, gap: 3 },
   bikeIdList: { ...type.caption, color: color.ink, fontVariant: ['tabular-nums'] },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  switchCopy: { flex: 1, minWidth: 0, gap: 2 },
+  switchTitle: { ...type.label, color: color.ink },
+  switchDesc: { ...type.caption, color: color.muted },
+  divider: { height: StyleSheet.hairlineWidth, backgroundColor: color.line },
 });

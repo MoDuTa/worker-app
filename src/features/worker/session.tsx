@@ -44,6 +44,7 @@ import {
   type OperationalAlert,
   type RoutePlan,
   type Station,
+  type TenantShutdownNotice,
   type UncertainQrRequest,
   type WorkAction,
   type WorkLog,
@@ -73,6 +74,7 @@ export type WorkerState = {
   lastQrLocation: { type: LocationType; id: string; name: string; coordinate: MapCoordinate; updatedAt: number } | null;
   activeLocation: ActiveWorkLocation | null;
   uncertainRequests: UncertainQrRequest[];
+  tenantShutdownNotice: TenantShutdownNotice | null;
   simulateUncertainQr: boolean;
   isOffline: boolean;
 };
@@ -168,6 +170,7 @@ function createInitialState(): WorkerState {
     },
     activeLocation: { type: 'station', id: 'st-seoul-forest', source: 'gps_candidate' },
     uncertainRequests: [],
+    tenantShutdownNotice: null,
     simulateUncertainQr: false,
     isOffline: false,
   };
@@ -231,6 +234,7 @@ export type WorkerContextValue = {
   markAllAlertsRead: () => void;
   toggleSimulateUncertainQr: () => void;
   toggleOfflineMode: () => void;
+  toggleTenantShutdownNotice: () => void;
   triggerDynamicEvent: (kind: DynamicEventKind) => void;
 };
 
@@ -908,8 +912,15 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
     return { ok: true as const };
   }, [driver, state.session?.active]);
 
-  // F-FOP-05 A1 & NF-FOP-02: 미확정 QR 0건 확인 → 비활성 종료, 예정 작업 취소, GPS 수집 중단, 적재량 유지
+  // F-FOP-05 A1·E2 & NF-FOP-02: 작업 중 방문·미확정 QR 0건 확인 → 비활성 종료, 예정 작업 취소, GPS 수집 중단, 적재량 유지
   const endWorkSession = useCallback(() => {
+    const inProgress = getInProgressStop(state.routePlan);
+    if (inProgress) {
+      return {
+        ok: false as const,
+        reason: `"${inProgress.targetName}" 작업이 진행 중입니다. 먼저 '대여소 작업 완료'를 누른 뒤 업무를 종료해 주세요.`,
+      };
+    }
     if (state.uncertainRequests.length > 0) {
       return {
         ok: false as const,
@@ -940,7 +951,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       };
     });
     return { ok: true as const };
-  }, [state.uncertainRequests.length]);
+  }, [state.routePlan, state.uncertainRequests.length]);
 
   const refreshRoutePlan = useCallback((note?: string) => {
     setState((prev) => {
@@ -1419,7 +1430,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
     [applyQrConfirmed, center.name, resolveActiveLocation, state],
   );
 
-  // F-FOP-08 A1: 현장 미발견 보고 (회수 스캔 전 & 미확정 0건, 메모 5~300자 → 예정 작업 취소 + EV-FOP-03 + 재최적화)
+  // F-FOP-08 A1: 자전거별 현장 미발견 보고 (해당 자전거 회수 전 & 미확정 0건, 메모 5~300자 → rental F-RNT-24 즉시 장기 미회수 반영 완료)
   const reportNotFound = useCallback(
     (stopId: string, bikeId: string, memo: string) => {
       if (state.isOffline) {
@@ -1428,28 +1439,29 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       if (!state.session?.active || !state.routePlan || !state.driverId) {
         return { ok: false as const, reason: '업무 중 활성 세션에서만 미발견 보고를 올릴 수 있습니다.' };
       }
-      if (state.uncertainRequests.length > 0) {
+      if (state.uncertainRequests.some((r) => r.bikeId === bikeId)) {
         return {
           ok: false as const,
-          reason: '미확정(처리 중) QR 스캔이 남아 있어 미발견 보고를 보류합니다. 스캔 확인 후 다시 시도해 주세요.',
+          reason: `${bikeId}의 미확정(처리 중) QR 스캔이 남아 있어 미발견 보고를 보류합니다. 스캔 확인 후 다시 시도해 주세요.`,
         };
       }
       const validation = validateNotFoundMemo(memo);
       if (!validation.ok) return { ok: false as const, reason: validation.error };
 
       const stop = state.routePlan.stops.find((s) => s.id === stopId);
-      if (!stop || stop.targetType !== 'station') {
-        return { ok: false as const, reason: '미발견 보고 대상 대여소 방문을 찾을 수 없습니다.' };
+      if (!stop || stop.targetType === 'center') {
+        return { ok: false as const, reason: '미발견 보고 대상 방문을 찾을 수 없습니다.' };
       }
-      if (stop.actual.faultPickup > 0) {
+      if (state.load.faultBikes.includes(bikeId) || state.load.normalBikes.includes(bikeId)) {
         return {
           ok: false as const,
-          reason: '이미 회수 스캔이 완료된 방문에서는 미발견 보고를 올릴 수 없습니다.',
+          reason: `${bikeId}는 이미 회수 스캔이 완료되어 미발견 보고를 올릴 수 없습니다.`,
         };
       }
 
       // 선택한 자전거가 현재 방문의 회수 대상(연결 신고 또는 해당 대여소 고장 자전거)인지 검증
       const validTargets = new Set<string>([
+        ...(stop.manualRecovery ? [stop.manualRecovery.bikeId] : []),
         ...(stop.linkedReports ?? []).map((r) => r.bikeId),
         ...state.bikes
           .filter((b) => b.locationType === 'station' && b.locationId === stop.targetId && b.status === 'fault')
@@ -1470,56 +1482,72 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         stationId: stop.targetId,
         stationName: stop.targetName,
         bikeId,
-        reportId: linked?.reportId,
+        reportId: linked?.reportId ?? stop.manualRecovery?.linkedReportId,
         driverId: state.driverId,
         memo: validation.value,
         reportedAt: now,
-        status: 'reported',
+        status: 'long_term_unrecovered',
       };
 
       setState((prev) => {
         if (!prev.routePlan || !prev.driverId) return prev;
-        const acc = driverAccounts.find((d) => d.id === prev.driverId);
-        if (!acc) return prev;
-        const ctr = centerFor(acc.centerId);
-        const nextSkipped = prev.skippedStopIds.includes(stop.targetId)
-          ? prev.skippedStopIds
-          : [...prev.skippedStopIds, stop.targetId];
-        const planCancelled: RoutePlan = {
-          ...prev.routePlan,
-          stops: prev.routePlan.stops.map((s) =>
-            s.id === stop.id
-              ? { ...s, status: 'cancelled' as const, cancelReason: `현장 미발견 보고 (${bikeId})` }
-              : s,
-          ),
-        };
-        const nextPlan = buildServerRoutePlan({
-          previousPlan: planCancelled,
-          center: ctr,
-          driverId: acc.id,
-          stations: prev.stations,
-          bikes: prev.bikes,
-          load: prev.load,
-          origin: prev.gpsCoordinate ?? prev.lastQrLocation?.coordinate ?? ctr,
-          skippedIds: nextSkipped,
-          note: `${stop.targetName} 현장 미발견 보고 반영 · 다음 노선 재계산`,
-          now,
+        const targetStop = prev.routePlan.stops.find((s) => s.id === stop.id);
+        if (!targetStop) return prev;
+
+        const nextFaultRec = Math.max(0, targetStop.recommended.faultPickup - 1);
+        const nextLinked = (targetStop.linkedReports ?? []).filter((r) => r.bikeId !== bikeId);
+        const hasRemainingWork =
+          nextFaultRec > 0 ||
+          targetStop.recommended.normalPickup - targetStop.actual.normalPickup > 0 ||
+          targetStop.recommended.normalDeploy - targetStop.actual.normalDeploy > 0;
+
+        const nextBikes = prev.bikes.map((b) =>
+          b.id === bikeId ? { ...b, rentalStatus: 'unrecovered' as const } : b,
+        );
+        const nextStations = prev.stations.map((st) =>
+          st.id === targetStop.targetId ? { ...st, faultBikes: Math.max(0, st.faultBikes - 1) } : st,
+        );
+
+        const updatedStops = prev.routePlan.stops.map((s) => {
+          if (s.id !== stop.id) return s;
+          if (!hasRemainingWork) {
+            return {
+              ...s,
+              status: 'cancelled' as const,
+              recommended: { ...s.recommended, faultPickup: nextFaultRec },
+              linkedReports: nextLinked,
+              cancelReason: `자전거별 미발견 보고 완료 (${bikeId})`,
+            };
+          }
+          return {
+            ...s,
+            recommended: { ...s.recommended, faultPickup: nextFaultRec },
+            linkedReports: nextLinked,
+          };
         });
+
+        const nextPlan: RoutePlan = {
+          ...prev.routePlan,
+          version: prev.routePlan.version + 1,
+          stops: updatedStops,
+        };
         const nextActive = getCurrentActiveStop(nextPlan);
-        return {
+        const next: WorkerState = {
           ...prev,
-          skippedStopIds: nextSkipped,
+          bikes: nextBikes,
+          stations: nextStations,
           routePlan: nextPlan,
           notFoundReports: [nfReport, ...prev.notFoundReports],
-          activeLocation: nextActive
-            ? { type: nextActive.targetType, id: nextActive.targetId, source: 'manual' }
-            : prev.activeLocation,
+          activeLocation:
+            !hasRemainingWork && nextActive
+              ? { type: nextActive.targetType, id: nextActive.targetId, source: 'manual' }
+              : prev.activeLocation,
           alerts: [
             {
               id: 'alert-nf-' + now,
               type: 'not_found',
-              title: `${stop.targetName} 현장 미발견 보고 완료 (${bikeId})`,
-              body: `지자체 관리자에게 미발견 알림(EV-FOP-03)을 전송하고 예정 작업을 취소했습니다. 사유: ${validation.value}`,
+              title: `${stop.targetName} 미발견 보고 · 장기 미회수 반영 완료 (${bikeId})`,
+              body: `rental(F-RNT-24)에 즉시 장기 미회수로 반영하고 관리자에게 참고 알림을 보냈습니다.${hasRemainingWork ? ' 같은 대여소의 나머지 작업은 계속 진행할 수 있어요.' : ''}`,
               timestamp: now,
               read: false,
               planVersion: nextPlan.version,
@@ -1527,14 +1555,25 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
             ...prev.alerts,
           ],
         };
+        liveStateRef.current = next;
+        return next;
       });
 
       return {
         ok: true as const,
-        message: `${bikeId} 현장 미발견 보고가 접수되었습니다. 관리자가 장기 미회수 여부를 최종 확정합니다.`,
+        message: `${bikeId} 미발견 보고가 즉시 장기 미회수로 반영되었습니다. 같은 대여소의 다른 작업은 그대로 계속 진행할 수 있어요.`,
       };
     },
-    [state.bikes, state.driverId, state.isOffline, state.routePlan, state.session?.active, state.uncertainRequests.length],
+    [
+      state.bikes,
+      state.driverId,
+      state.isOffline,
+      state.load.faultBikes,
+      state.load.normalBikes,
+      state.routePlan,
+      state.session?.active,
+      state.uncertainRequests,
+    ],
   );
 
   const requeryUncertainQr = useCallback(
@@ -1695,6 +1734,18 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
 
   const toggleOfflineMode = useCallback(() => {
     setState((prev) => ({ ...prev, isOffline: !prev.isOffline }));
+  }, []);
+
+  const toggleTenantShutdownNotice = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      tenantShutdownNotice: prev.tenantShutdownNotice
+        ? null
+        : {
+            scheduledAt: Date.now() + 2 * 3_600_000,
+            message: '지자체 운영 종료 예정 시각 전까지 적재 중인 정상 자전거 하차 및 고장 자전거 센터 입고를 완료해 주세요.',
+          },
+    }));
   }, []);
 
   // F-FOP-09 & F-FOP-10 Acceptance Test Simulator
@@ -1920,6 +1971,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
     markAllAlertsRead,
     toggleSimulateUncertainQr,
     toggleOfflineMode,
+    toggleTenantShutdownNotice,
     triggerDynamicEvent,
   };
 

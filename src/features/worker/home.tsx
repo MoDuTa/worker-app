@@ -38,18 +38,6 @@ export function HomeTabScreen() {
   const freeCount = remainingCapacity(state.load);
   const elapsed = active && state.session ? formatElapsed(now - state.session.startedAt) : '00:00:00';
 
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
-  const todayLogs = state.logs.filter(
-    (log) => log.status === 'confirmed' && log.driverId === (driver?.id ?? '') && log.timestamp >= startOfDay.getTime(),
-  );
-  const todayStats = {
-    normalPickup: todayLogs.filter((l) => l.action === 'normal_pickup' || l.action === 'center_load_normal').length,
-    normalDeploy: todayLogs.filter((l) => l.action === 'normal_deploy' || l.action === 'initial_dock').length,
-    faultPickup: todayLogs.filter((l) => l.action === 'fault_pickup' || l.action === 'fault_found').length,
-    centerReturn: todayLogs.filter((l) => l.action === 'center_unload_fault' || l.action === 'center_unload_normal').length,
-  };
-
   const latestUnread = state.alerts.find((a) => !a.read);
   const remainingStops = (state.routePlan?.stops ?? []).filter((s) => isActiveStopStatus(s.status));
   const nextStop = getCurrentActiveStop(state.routePlan);
@@ -141,6 +129,22 @@ export function HomeTabScreen() {
         <Surface style={styles.uncertainBanner}>
           <Chip tone="red">로컬 저장 상태 보호 중</Chip>
           <Copy style={styles.offlineHint}>{storageError}</Copy>
+        </Surface>
+      ) : null}
+
+      {state.tenantShutdownNotice && usedCount > 0 ? (
+        <Surface style={styles.shutdownBanner}>
+          <View style={styles.rowBetween}>
+            <Chip tone="amber">지자체 운영 종료 예정 안내</Chip>
+            <Copy style={styles.shutdownTime}>
+              {new Date(state.tenantShutdownNotice.scheduledAt).toLocaleTimeString('ko-KR', {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}{' '}
+              예정
+            </Copy>
+          </View>
+          <Copy style={styles.offlineHint}>{state.tenantShutdownNotice.message}</Copy>
         </Surface>
       ) : null}
 
@@ -263,8 +267,14 @@ export function HomeTabScreen() {
         <Surface style={styles.nextCard}>
           <View style={styles.rowBetween}>
             <View style={styles.chipRow}>
-              <Chip tone="green">
-                {nextStop.targetType === 'center' ? '종점 · 센터' : nextStop.status === 'in_progress' ? '작업 중' : '1번 정류장'}
+              <Chip tone={nextStop.manualRecovery ? 'amber' : 'green'}>
+                {nextStop.manualRecovery
+                  ? '수동 회수'
+                  : nextStop.targetType === 'center'
+                    ? '종점 · 센터'
+                    : nextStop.status === 'in_progress'
+                      ? '작업 중'
+                      : '1번 정류장'}
               </Chip>
               {nextStop.urgent ? <Chip tone="red">우선</Chip> : null}
               {nextStop.isImminentArrival ? <Chip tone="blue">500m 도착 임박</Chip> : null}
@@ -275,7 +285,11 @@ export function HomeTabScreen() {
 
           <View style={styles.nextCopy}>
             <Copy style={styles.nextTitle}>{nextStop.targetName}</Copy>
-            <Copy style={styles.nextSub}>{nextStop.address}</Copy>
+            <Copy style={styles.nextSub}>
+              {nextStop.manualRecovery
+                ? `${nextStop.manualRecovery.bikeId} · ${nextStop.manualRecovery.lastLocationText} (확인 ${new Date(nextStop.manualRecovery.lastSeenAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })})`
+                : nextStop.address}
+            </Copy>
           </View>
 
           <View style={styles.badgeRow}>
@@ -322,35 +336,6 @@ export function HomeTabScreen() {
           </View>
         </Surface>
       )}
-
-      {/* Today's Performance Summary */}
-      <View style={styles.sectionHeader}>
-        <TextLine kind="heading">오늘 실적</TextLine>
-        <TouchableOpacity activeOpacity={0.75} onPress={() => router.navigate('/(tabs)/history')}>
-          <Copy style={styles.sectionLink}>이력 ›</Copy>
-        </TouchableOpacity>
-      </View>
-
-      <View style={styles.metricGrid}>
-        <View style={styles.metricCard}>
-          <Copy style={styles.metricLabel}>정상 회수</Copy>
-          <Copy style={styles.metricValue}>{todayStats.normalPickup}</Copy>
-        </View>
-        <View style={styles.metricCard}>
-          <Copy style={styles.metricLabel}>정상 배치</Copy>
-          <Copy style={styles.metricValue}>{todayStats.normalDeploy}</Copy>
-        </View>
-        <View style={styles.metricCard}>
-          <Copy style={styles.metricLabel}>고장 회수</Copy>
-          <Copy style={[styles.metricValue, todayStats.faultPickup > 0 && { color: color.danger }]}>
-            {todayStats.faultPickup}
-          </Copy>
-        </View>
-        <View style={styles.metricCard}>
-          <Copy style={styles.metricLabel}>센터 반납</Copy>
-          <Copy style={styles.metricValue}>{todayStats.centerReturn}</Copy>
-        </View>
-      </View>
     </Page>
   );
 }
@@ -394,6 +379,8 @@ const styles = StyleSheet.create({
   alertBannerAmber: { backgroundColor: color.amberBg, borderColor: '#F0D89A' },
   alertTitle: { ...type.label, color: color.ink },
   uncertainBanner: { backgroundColor: color.dangerBg, borderColor: '#E9B8BE', paddingVertical: 11 },
+  shutdownBanner: { backgroundColor: color.amberBg, borderColor: '#F0D89A', paddingVertical: 11 },
+  shutdownTime: { ...type.caption, color: color.amber, fontVariant: ['tabular-nums'] },
   offlineHint: { ...type.caption, color: color.ink },
   dangerLink: { ...type.label, fontSize: 13, color: color.danger },
   hero: {
@@ -481,18 +468,4 @@ const styles = StyleSheet.create({
   qtyGreen: { backgroundColor: color.soft, borderColor: '#B8DAC6' },
   nextActions: { flexDirection: 'row', gap: 8 },
   flexBtn: { flex: 1 },
-  metricGrid: { flexDirection: 'row', gap: 8 },
-  metricCard: {
-    flex: 1,
-    backgroundColor: color.white,
-    borderWidth: 1,
-    borderColor: color.line,
-    borderRadius: 14,
-    paddingVertical: 12,
-    paddingHorizontal: 8,
-    alignItems: 'center',
-    gap: 3,
-  },
-  metricLabel: { ...type.caption, fontSize: 12, color: color.muted, textAlign: 'center' },
-  metricValue: { ...type.heading, color: color.ink, fontVariant: ['tabular-nums'] },
 });

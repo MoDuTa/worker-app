@@ -125,6 +125,7 @@ export function RouteTabScreen() {
   const currentNormal = state.load.normalBikes.length;
   const currentFault = state.load.faultBikes.length;
   const currentTotal = totalLoad(state.load);
+  const activeWindowLabel = centerStations.find((s) => !s.forecast.stale)?.forecast.windowLabel;
 
   const projectedByStop = useMemo(() => {
     const map = new Map<string, { normal: number; fault: number }>();
@@ -200,6 +201,7 @@ export function RouteTabScreen() {
           <Copy style={styles.statusMeta}>
             적재 {currentTotal}/{MAX_TRUCK_CAPACITY}대
             {currentFault > 0 ? ` (고장 ${currentFault})` : ''}
+            {activeWindowLabel ? ` · ${activeWindowLabel} 기준` : ''}
           </Copy>
         </View>
         {sessionActive ? (
@@ -351,6 +353,7 @@ export function RouteTabScreen() {
                   <View style={styles.cardTopRow}>
                     <View style={styles.titleRow}>
                       <Copy style={styles.stopName}>{stop.targetName}</Copy>
+                      {stop.manualRecovery ? <Chip tone="amber">수동 회수</Chip> : null}
                       {isCurrent ? (
                         <Chip tone="green">{stop.status === 'in_progress' ? '작업 중' : '현재'}</Chip>
                       ) : null}
@@ -402,12 +405,30 @@ export function RouteTabScreen() {
                     ))}
                   </View>
 
+                  {/* Concrete Fault/Report Recovery Bike List or Manual Recovery Info */}
+                  {stop.manualRecovery ? (
+                    <Copy style={styles.recoveryLine} numberOfLines={2}>
+                      대상 {stop.manualRecovery.bikeId} · {stop.manualRecovery.lastLocationText} (확인{' '}
+                      {new Date(stop.manualRecovery.lastSeenAt).toLocaleTimeString('ko-KR', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                      )
+                    </Copy>
+                  ) : stop.linkedReports?.length ? (
+                    <Copy style={styles.recoveryLine} numberOfLines={2}>
+                      회수 대상: {stop.linkedReports.map((r) => `${r.bikeId}(${r.summary})`).join(', ')}
+                    </Copy>
+                  ) : null}
+
                   {/* One Concise Meta Line */}
                   <Copy style={styles.metaLine}>
                     {station
                       ? station.forecast.stale
                         ? `재고 ${station.normalBikes}대 (예측 미수신) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
-                        : `재고 ${station.normalBikes}대 (적정 ${station.forecast.min}~${station.forecast.max}) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
+                        : station.forecast.target != null
+                          ? `재고 ${station.normalBikes}대 (최소 ${station.forecast.min}·적정 ${station.forecast.target}·최대 ${station.forecast.max}) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
+                          : `재고 ${station.normalBikes}대 (적정 ${station.forecast.min}~${station.forecast.max}) → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`
                       : `소속 센터 하차·상차 구역 → 작업 후 ${projectedTotal}/${MAX_TRUCK_CAPACITY}대`}
                   </Copy>
                 </TouchableOpacity>
@@ -424,7 +445,7 @@ export function RouteTabScreen() {
                     />
                     {sessionActive && stop.status === 'in_progress' ? (
                       <Button
-                        title="방문 완료"
+                        title={isCenter ? '센터 하차 완료' : '대여소 작업 완료'}
                         icon="check"
                         secondary
                         compact
@@ -598,6 +619,7 @@ const styles = StyleSheet.create({
   qtyCount: { ...type.action, fontSize: 15, lineHeight: 19, fontVariant: ['tabular-nums'] },
   qtyProgress: { ...type.caption, fontSize: 11, lineHeight: 15, color: color.muted, fontVariant: ['tabular-nums'] },
 
+  recoveryLine: { ...type.caption, fontSize: 12, lineHeight: 17, color: color.danger },
   metaLine: { ...type.caption, fontSize: 12, lineHeight: 17, color: color.muted, fontVariant: ['tabular-nums'] },
   currentActions: { flexDirection: 'row', gap: 8, paddingTop: 2 },
   flexBtn: { flex: 1 },

@@ -46,7 +46,8 @@ export const DRIVER_API_ENDPOINTS = {
   // F-FOP-08
   scanRecover: 'POST /driver/scans/recover',
   scanCenterUnload: 'POST /driver/scans/center-unload',
-  reportNotFound: (stopId: string) => `POST /driver/route/stops/${stopId}/not-found`,
+  reportNotFound: (stopId: string, bikeId: string) =>
+    `POST /driver/route/stops/${stopId}/bikes/${bikeId}/not-found`,
 } as const;
 
 export function endpointForAction(action: WorkAction): string {
@@ -72,12 +73,6 @@ export type DriverHomeResponse = {
   center: Center | null;
   load: DriverLoad;
   remainingCapacity: number;
-  todayCounts: {
-    normalPickup: number;
-    normalDeploy: number;
-    faultPickup: number;
-    centerReturn: number;
-  };
   routePlan: RoutePlan | null;
 };
 
@@ -175,13 +170,30 @@ export function validateDateRange(
   startDate: string,
   endDate: string,
 ): { ok: true; startMs: number; endMs: number } | { ok: false; error: string } {
-  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-  if (!datePattern.test(startDate.trim()) || !datePattern.test(endDate.trim())) {
+  const datePattern = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const startMatch = datePattern.exec(startDate.trim());
+  const endMatch = datePattern.exec(endDate.trim());
+  if (!startMatch || !endMatch) {
     return { ok: false, error: '날짜는 YYYY-MM-DD 형식으로 입력해 주세요.' };
   }
-  const start = new Date(`${startDate.trim()}T00:00:00`);
-  const end = new Date(`${endDate.trim()}T23:59:59.999`);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+  const parseExact = (m: RegExpExecArray, endOfDay: boolean) => {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const dt = endOfDay ? new Date(y, mo - 1, d, 23, 59, 59, 999) : new Date(y, mo - 1, d, 0, 0, 0, 0);
+    if (
+      Number.isNaN(dt.getTime()) ||
+      dt.getFullYear() !== y ||
+      dt.getMonth() !== mo - 1 ||
+      dt.getDate() !== d
+    ) {
+      return null;
+    }
+    return dt;
+  };
+  const start = parseExact(startMatch, false);
+  const end = parseExact(endMatch, true);
+  if (!start || !end) {
     return { ok: false, error: '올바른 날짜를 입력해 주세요.' };
   }
   if (start.getTime() > end.getTime()) {

@@ -61,37 +61,6 @@ export function HistoryTabScreen() {
 
   const visibleLogs = filteredLogs.slice(0, visibleCount);
 
-  const stats = useMemo(() => {
-    const ok = filteredLogs.filter((l) => l.status === 'confirmed');
-    return {
-      total: ok.length,
-      normalPickup: ok.filter((l) => l.action === 'normal_pickup' || l.action === 'center_load_normal').length,
-      normalDeploy: ok.filter((l) => l.action === 'normal_deploy' || l.action === 'initial_dock').length,
-      faultPickup: ok.filter((l) => l.action === 'fault_pickup' || l.action === 'fault_found').length,
-      centerReturn: ok.filter((l) => l.action === 'center_unload_fault' || l.action === 'center_unload_normal').length,
-    };
-  }, [filteredLogs]);
-
-  const visitedSummary = useMemo(() => {
-    const map = new Map<string, { name: string; count: number; lastAt: number; actions: Set<string> }>();
-    for (const log of filteredLogs) {
-      const existing = map.get(log.locationId);
-      if (existing) {
-        existing.count += 1;
-        existing.lastAt = Math.max(existing.lastAt, log.timestamp);
-        existing.actions.add(formatActionLabel(log.action));
-      } else {
-        map.set(log.locationId, {
-          name: log.locationName,
-          count: 1,
-          lastAt: log.timestamp,
-          actions: new Set([formatActionLabel(log.action)]),
-        });
-      }
-    }
-    return Array.from(map.entries()).map(([id, value]) => ({ id, ...value }));
-  }, [filteredLogs]);
-
   const formatTime = (log: WorkLog) =>
     new Date(log.timestamp).toLocaleString('ko-KR', {
       month: 'numeric',
@@ -103,7 +72,7 @@ export function HistoryTabScreen() {
   return (
     <Page
       title="업무 이력"
-      subtitle={`${center.name} · 기간별 실적과 방문 대여소별 QR 처리 기록`}
+      subtitle={`${center.name} · 기간별 QR 스캔 및 현장 미발견 보고 기록`}
       tab>
       {/* Period Segment Filter (matching mobile-app rental.tsx segment + F-FOP-06 custom date range) */}
       <View style={styles.segment}>
@@ -164,56 +133,6 @@ export function HistoryTabScreen() {
         </Surface>
       ) : null}
 
-      {/* Period Performance Summary */}
-      <Surface>
-        <View style={styles.rowBetween}>
-          <TextLine kind="heading">기간별 실적</TextLine>
-          <Chip tone="green">총 {stats.total}건 처리</Chip>
-        </View>
-        <View style={styles.statRow}>
-          <View style={styles.statCell}>
-            <Copy style={styles.statLabel}>정상 회수</Copy>
-            <Copy style={styles.statValue}>{stats.normalPickup}대</Copy>
-          </View>
-          <View style={styles.statCell}>
-            <Copy style={styles.statLabel}>정상 배치</Copy>
-            <Copy style={styles.statValue}>{stats.normalDeploy}대</Copy>
-          </View>
-          <View style={styles.statCell}>
-            <Copy style={styles.statLabel}>고장 회수</Copy>
-            <Copy style={[styles.statValue, stats.faultPickup > 0 && { color: color.danger }]}>
-              {stats.faultPickup}대
-            </Copy>
-          </View>
-          <View style={styles.statCell}>
-            <Copy style={styles.statLabel}>센터 반납</Copy>
-            <Copy style={styles.statValue}>{stats.centerReturn}대</Copy>
-          </View>
-        </View>
-      </Surface>
-
-      {/* Visited Locations */}
-      <View style={styles.sectionHeader}>
-        <TextLine kind="heading">방문 대여소 · 센터</TextLine>
-        <Copy style={styles.sectionMeta}>{visitedSummary.length}곳</Copy>
-      </View>
-
-      {visitedSummary.length ? (
-        <View style={styles.visitedList}>
-          {visitedSummary.map((item) => (
-            <Surface key={item.id} style={styles.visitedCard}>
-              <View style={styles.rowBetween}>
-                <Copy style={styles.visitedName}>{item.name}</Copy>
-                <Chip tone="plain">{item.count}대</Chip>
-              </View>
-              <Copy style={styles.visitedMeta}>{Array.from(item.actions).join(' · ')}</Copy>
-            </Surface>
-          ))}
-        </View>
-      ) : (
-        <Empty title="방문 기록이 없어요" description="QR 작업을 완료하면 방문 대여소와 실적이 자동으로 집계됩니다." />
-      )}
-
       {/* Not Found Reports (F-FOP-08 A1) */}
       {filteredNotFound.length > 0 ? (
         <>
@@ -228,8 +147,19 @@ export function HistoryTabScreen() {
                   <Copy style={styles.visitedName}>
                     {rep.stationName} · {rep.bikeId}
                   </Copy>
-                  <Chip tone={rep.status === 'long_term_unrecovered' ? 'red' : 'amber'}>
-                    {rep.status === 'long_term_unrecovered' ? '장기 미회수' : '미발견 보고'}
+                  <Chip
+                    tone={
+                      rep.status === 'long_term_unrecovered'
+                        ? 'green'
+                        : rep.status === 'processing'
+                          ? 'amber'
+                          : 'red'
+                    }>
+                    {rep.status === 'long_term_unrecovered'
+                      ? '장기 미회수 반영 완료'
+                      : rep.status === 'processing'
+                        ? '반영 처리 중'
+                        : '반영 실패'}
                   </Chip>
                 </View>
                 <Copy style={styles.visitedMeta}>{rep.memo}</Copy>
@@ -302,18 +232,6 @@ const styles = StyleSheet.create({
   dateField: { flex: 1 },
   logListWrap: { gap: 8 },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  statRow: { flexDirection: 'row', gap: 8 },
-  statCell: {
-    flex: 1,
-    backgroundColor: color.bg,
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-    gap: 2,
-  },
-  statLabel: { ...type.caption, fontSize: 11, color: color.muted, textAlign: 'center' },
-  statValue: { ...type.action, color: color.ink, fontVariant: ['tabular-nums'] },
   sectionHeader: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 },
   sectionMeta: { ...type.caption, color: color.muted },
   visitedList: { gap: 8 },
