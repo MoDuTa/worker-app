@@ -35,8 +35,6 @@ export function QrTabScreen() {
     reportNotFound,
     requeryUncertainQr,
     finishCurrentStop,
-    toggleSimulateUncertainQr,
-    toggleOfflineMode,
   } = useWorker();
 
   const focused = useIsFocused();
@@ -118,34 +116,33 @@ export function QrTabScreen() {
   const usedCount = totalLoad(state.load);
   const freeCount = remainingCapacity(state.load);
 
-  // Quick demo QR tags relevant to the active location + loaded truck bikes + spec edge bikes
-  const quickBikes = useMemo(() => {
-    const atLocation = state.bikes
-      .filter(
-        (b) =>
-          b.locationType === activeLocType &&
-          b.locationId === activeLocId &&
-          b.rentalStatus === 'available',
-      )
-      .slice(0, 6);
-    const onTruck = state.bikes.filter(
-      (b) => state.load.normalBikes.includes(b.id) || state.load.faultBikes.includes(b.id),
-    );
-    const undeployed = state.bikes
-      .filter((b) => b.rentalStatus === 'undeployed' && b.locationType === 'center')
-      .slice(0, 2);
-    const blockedRenting = state.bikes.find((b) => b.rentalStatus === 'renting');
-    return { atLocation, onTruck, undeployed, blockedRenting };
-  }, [activeLocId, activeLocType, state.bikes, state.load.faultBikes, state.load.normalBikes]);
-
   const notFoundCandidates = useMemo(() => {
-    if (!matchingStop || matchingStop.targetType !== 'station') return [];
+    if (!matchingStop || matchingStop.targetType === 'center') return [];
+    const fromManual = matchingStop.manualRecovery ? [matchingStop.manualRecovery.bikeId] : [];
     const fromReports = (matchingStop.linkedReports ?? []).map((r) => r.bikeId);
     const stationFaults = state.bikes
-      .filter((b) => b.locationType === 'station' && b.locationId === matchingStop.targetId && b.status === 'fault')
+      .filter(
+        (b) =>
+          b.locationType === 'station' &&
+          b.locationId === matchingStop.targetId &&
+          b.status === 'fault' &&
+          b.rentalStatus !== 'unrecovered',
+      )
       .map((b) => b.id);
-    return Array.from(new Set([...fromReports, ...stationFaults]));
-  }, [matchingStop, state.bikes]);
+    const reportedIds = new Set(
+      state.notFoundReports.filter((r) => r.stopId === matchingStop.id).map((r) => r.bikeId),
+    );
+    const unrecoveredIds = new Set(
+      state.bikes.filter((b) => b.rentalStatus === 'unrecovered').map((b) => b.id),
+    );
+    return Array.from(new Set([...fromManual, ...fromReports, ...stationFaults])).filter(
+      (id) =>
+        !state.load.faultBikes.includes(id) &&
+        !state.load.normalBikes.includes(id) &&
+        !reportedIds.has(id) &&
+        !unrecoveredIds.has(id),
+    );
+  }, [matchingStop, state.bikes, state.load.faultBikes, state.load.normalBikes, state.notFoundReports]);
 
   const currentStopId = matchingStop?.id ?? '';
   const activeNotFoundDraft =
@@ -155,12 +152,12 @@ export function QrTabScreen() {
     : (notFoundCandidates[0] ?? '');
   const notFoundMemo = activeNotFoundDraft.memo;
 
+  // F-FOP-08 A1: 자전거별 미발견 보고는 아직 회수 스캔 전인 대상 자전거가 1대 이상 남아 있으면 언제든 가능
   const canReportNotFound =
     !!state.session?.active &&
     !!matchingStop &&
     isActiveStopStatus(matchingStop.status) &&
-    matchingStop.recommended.faultPickup > 0 &&
-    matchingStop.actual.faultPickup === 0;
+    notFoundCandidates.length > 0;
 
   const recentLogs = state.logs.slice(0, 5);
 
@@ -496,7 +493,7 @@ export function QrTabScreen() {
               />
             ) : (
               <Button
-                title="현재 방문 종료 및 동선 갱신"
+                title="대여소 작업 완료"
                 icon="check"
                 secondary
                 compact
@@ -588,26 +585,26 @@ export function QrTabScreen() {
           </TextLine>
           <TextLine>{stopConflict.message}</TextLine>
           <Button
-            title={`${stopConflict.conflictStopName} 방문 완료 확정`}
+            title={`${stopConflict.conflictStopName} 대여소 작업 완료`}
             icon="check"
             compact
             onPress={() => {
               const res = finishCurrentStop(stopConflict.conflictStopId, { preserveActiveLocation: true });
               if (!res.ok) {
-                setFeedback({ tone: 'red', title: '방문 완료 보류', detail: res.reason });
+                setFeedback({ tone: 'red', title: '대여소 작업 완료 보류', detail: res.reason });
                 return;
               }
               setStopConflict(null);
               if (res.preservedLocationValid === false) {
                 setFeedback({
                   tone: 'amber',
-                  title: `${stopConflict.conflictStopName} 방문 완료 · 위치 재선택 필요`,
+                  title: `${stopConflict.conflictStopName} 대여소 작업 완료 · 위치 재선택 필요`,
                   detail: `현재 선택된 위치(${activeLocName})는 취소되었거나 더 이상 작업 가능하지 않습니다. 상단 '위치 변경'에서 작업 위치를 다시 선택해 주세요.`,
                 });
               } else {
                 setFeedback({
                   tone: 'green',
-                  title: `${stopConflict.conflictStopName} 방문 완료 확정`,
+                  title: `${stopConflict.conflictStopName} 대여소 작업 완료`,
                   detail: `현재 선택된 위치(${activeLocName})를 유지했습니다. 이제 새 QR 작업을 계속 진행할 수 있어요.`,
                 });
               }
@@ -724,7 +721,7 @@ export function QrTabScreen() {
         />
       ) : null}
 
-      {/* Scanner Options */}
+      {/* Scanner Option (Production only — simulation toggles live in Profile > Developer Tools) */}
       <Surface>
         <View style={styles.switchRow}>
           <View style={styles.switchCopy}>
@@ -736,32 +733,6 @@ export function QrTabScreen() {
             value={continuousMode}
             onValueChange={setContinuousMode}
             trackColor={{ false: color.line, true: color.accent }}
-          />
-        </View>
-        <View style={styles.divider} />
-        <View style={styles.switchRow}>
-          <View style={styles.switchCopy}>
-            <Copy style={styles.switchTitle}>네트워크 응답 불명확 시뮬레이션</Copy>
-            <Copy style={styles.switchDesc}>UUID 기록 후 응답 미확정 시 30초 자동·수동 재조회 흐름을 검증합니다.</Copy>
-          </View>
-          <Switch
-            accessibilityLabel="네트워크 응답 불명확 시뮬레이션"
-            value={state.simulateUncertainQr}
-            onValueChange={toggleSimulateUncertainQr}
-            trackColor={{ false: color.line, true: color.danger }}
-          />
-        </View>
-        <View style={styles.divider} />
-        <View style={styles.switchRow}>
-          <View style={styles.switchCopy}>
-            <Copy style={styles.switchTitle}>오프라인 단절 시뮬레이션</Copy>
-            <Copy style={styles.switchDesc}>네트워크 끊김 시 QR 스캔 차단 및 안내 배너(S1 E1)를 검증합니다.</Copy>
-          </View>
-          <Switch
-            accessibilityLabel="오프라인 단절 시뮬레이션"
-            value={state.isOffline}
-            onValueChange={toggleOfflineMode}
-            trackColor={{ false: color.line, true: color.danger }}
           />
         </View>
       </Surface>
@@ -840,7 +811,7 @@ export function QrTabScreen() {
           {showNotFoundForm && canReportNotFound ? (
             <View style={styles.inlineForm}>
               <Copy style={styles.formGuide}>
-                고장·신고 회수 방문지에서 자전거를 찾지 못한 경우 회수 전 미발견 보고를 남길 수 있어요 (5~300자).
+                회수 대상 자전거를 현장에서 찾지 못한 경우 자전거별로 미발견 보고를 제출하면 즉시 장기 미회수로 반영됩니다 (5~300자).
               </Copy>
               {notFoundCandidates.length > 0 ? (
                 <View style={styles.quickGrid}>
@@ -904,91 +875,6 @@ export function QrTabScreen() {
         disabled={!manualCode.trim() || state.isOffline}
         onPress={() => processCode(manualCode)}
       />
-
-      {/* Quick Field QR Simulation Chips */}
-      <Surface>
-        <TextLine kind="heading">현장 자전거 빠른 스캔 (체험)</TextLine>
-        <Copy style={styles.quickSubtitle}>현재 위치({activeLocName}) 보관 자전거</Copy>
-        <View style={styles.quickGrid}>
-          {quickBikes.atLocation.length ? (
-            quickBikes.atLocation.map((bike) => (
-              <Pressable
-                key={bike.id}
-                onPress={() => processCode(bike.id)}
-                style={({ pressed }) => [
-                  styles.quickChip,
-                  bike.status === 'fault' && styles.quickChipFault,
-                  pressed && { opacity: 0.72 },
-                ]}>
-                <Copy style={[styles.quickCode, bike.status === 'fault' && { color: color.danger }]}>
-                  {bike.id}
-                </Copy>
-                <Copy style={[styles.quickTag, bike.status === 'fault' && { color: color.danger }]}>
-                  {bike.status === 'fault' ? `고장 · ${bike.faultType ?? '회수'}` : activeLocType === 'center' ? '정상 상차' : '정상 회수'}
-                </Copy>
-              </Pressable>
-            ))
-          ) : (
-            <Copy style={styles.emptySmall}>이 위치에 등록된 체험 자전거가 없어요.</Copy>
-          )}
-        </View>
-
-        <Copy style={styles.quickSubtitle}>트럭 적재 중 자전거 ({usedCount}대)</Copy>
-        <View style={styles.quickGrid}>
-          {quickBikes.onTruck.length ? (
-            quickBikes.onTruck.map((bike) => {
-              const isFault = state.load.faultBikes.includes(bike.id);
-              return (
-                <Pressable
-                  key={bike.id}
-                  onPress={() => processCode(bike.id)}
-                  style={({ pressed }) => [
-                    styles.quickChip,
-                    isFault ? styles.quickChipFault : styles.quickChipTruck,
-                    pressed && { opacity: 0.72 },
-                  ]}>
-                  <Copy style={[styles.quickCode, isFault ? { color: color.danger } : { color: color.blue }]}>
-                    {bike.id}
-                  </Copy>
-                  <Copy style={[styles.quickTag, isFault ? { color: color.danger } : { color: color.blue }]}>
-                    {isFault
-                      ? activeLocType === 'center'
-                        ? '고장 센터 하차'
-                        : '고장 (센터만 하차)'
-                      : activeLocType === 'center'
-                        ? '정상 센터 하차'
-                        : '정상 배치'}
-                  </Copy>
-                </Pressable>
-              );
-            })
-          ) : (
-            <Copy style={styles.emptySmall}>현재 트럭에 적재된 자전거가 없습니다.</Copy>
-          )}
-        </View>
-        <Copy style={styles.quickSubtitle}>명세 검증 시나리오 (최초 거치 · 대여 중 차단)</Copy>
-        <View style={styles.quickGrid}>
-          {quickBikes.undeployed.map((bike) => (
-            <Pressable
-              key={bike.id}
-              onPress={() => processCode(bike.id)}
-              style={({ pressed }) => [styles.quickChip, styles.quickChipGreen, pressed && { opacity: 0.72 }]}>
-              <Copy style={[styles.quickCode, { color: color.accent }]}>{bike.id}</Copy>
-              <Copy style={[styles.quickTag, { color: color.accent }]}>
-                {activeLocType === 'station' ? '미배치 · 최초 거치' : '미배치 · 센터 상차'}
-              </Copy>
-            </Pressable>
-          ))}
-          {quickBikes.blockedRenting ? (
-            <Pressable
-              onPress={() => processCode(quickBikes.blockedRenting!.id)}
-              style={({ pressed }) => [styles.quickChip, styles.quickChipFault, pressed && { opacity: 0.72 }]}>
-              <Copy style={[styles.quickCode, { color: color.danger }]}>{quickBikes.blockedRenting.id}</Copy>
-              <Copy style={[styles.quickTag, { color: color.danger }]}>대여 중 (스캔 차단)</Copy>
-            </Pressable>
-          ) : null}
-        </View>
-      </Surface>
 
       {/* Recent QR Results */}
       {recentLogs.length > 0 ? (

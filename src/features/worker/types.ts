@@ -33,6 +33,7 @@ export type DriverAccount = {
 
 export type StationForecast = {
   min: number;
+  target?: number; // AI 2시간 단위 적정 수량 (R-FOP-04)
   max: number;
   updatedAt: number;
   windowLabel: string;
@@ -130,6 +131,13 @@ export type LinkedReportSummary = {
 // 명세서 0.3 방문 계획 · 예정 작업 상태
 export type RouteStopStatus = 'pending' | 'arrived' | 'in_progress' | 'completed' | 'skipped' | 'cancelled';
 
+export type ManualRecoveryInfo = {
+  bikeId: string;
+  lastLocationText: string;
+  lastSeenAt: number;
+  linkedReportId?: string;
+};
+
 export type RouteStop = {
   id: string;
   order: number;
@@ -146,6 +154,7 @@ export type RouteStop = {
   urgent?: boolean;
   isImminentArrival?: boolean; // 반경 500m 이내 도착 임박 보호 (R-FOP-04)
   linkedReports?: LinkedReportSummary[];
+  manualRecovery?: ManualRecoveryInfo; // 대여소 밖 수동 회수 방문 (F-FOP-06, F-FOP-08 A2)
   skipReason?: string;
   cancelReason?: string;
 };
@@ -194,8 +203,13 @@ export type UncertainQrRequest = {
   note?: string;
 };
 
-// 명세서 0.2 회수 미발견 기록 (F-FOP-08 A1)
-export type NotFoundReportStatus = 'reported' | 'long_term_unrecovered';
+// 명세서 0.2 회수 미발견 반영 상태: 처리 중 / 장기 미회수 반영 완료(rental F-RNT-24) / 실패
+export type NotFoundReportStatus = 'processing' | 'long_term_unrecovered' | 'failed';
+
+export type TenantShutdownNotice = {
+  scheduledAt: number;
+  message: string;
+};
 
 export type NotFoundReport = {
   id: string;
@@ -226,4 +240,4 @@ export type ActiveWorkLocation = {
   source: 'gps_candidate' | 'last_qr' | 'manual';
 };
 
-export type WorkerScreen = 'login' | 'station' | 'center' | 'search' | 'notifications' | 'log' | 'profile';
+export type WorkerScreen = 'login' | 'station' | 'center' | 'search' | 'notifications' | 'log' | 'profile' | 'devtools';
