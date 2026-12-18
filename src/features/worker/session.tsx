@@ -1459,12 +1459,28 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      const alreadyReported =
+        state.bikes.some((b) => b.id === bikeId && b.rentalStatus === 'unrecovered') ||
+        state.notFoundReports.some((r) => r.stopId === stop.id && r.bikeId === bikeId);
+      if (alreadyReported) {
+        return {
+          ok: false as const,
+          reason: `${bikeId}는 이미 현장 미발견(장기 미회수) 보고가 완료되었습니다.`,
+        };
+      }
+
       // 선택한 자전거가 현재 방문의 회수 대상(연결 신고 또는 해당 대여소 고장 자전거)인지 검증
       const validTargets = new Set<string>([
         ...(stop.manualRecovery ? [stop.manualRecovery.bikeId] : []),
         ...(stop.linkedReports ?? []).map((r) => r.bikeId),
         ...state.bikes
-          .filter((b) => b.locationType === 'station' && b.locationId === stop.targetId && b.status === 'fault')
+          .filter(
+            (b) =>
+              b.locationType === 'station' &&
+              b.locationId === stop.targetId &&
+              b.status === 'fault' &&
+              b.rentalStatus !== 'unrecovered',
+          )
           .map((b) => b.id),
       ]);
       if (!validTargets.has(bikeId)) {
@@ -1493,6 +1509,10 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
         if (!prev.routePlan || !prev.driverId) return prev;
         const targetStop = prev.routePlan.stops.find((s) => s.id === stop.id);
         if (!targetStop) return prev;
+        const alreadyInPrev =
+          prev.bikes.some((b) => b.id === bikeId && b.rentalStatus === 'unrecovered') ||
+          prev.notFoundReports.some((r) => r.stopId === stop.id && r.bikeId === bikeId);
+        if (alreadyInPrev) return prev;
 
         const nextFaultRec = Math.max(0, targetStop.recommended.faultPickup - 1);
         const nextLinked = (targetStop.linkedReports ?? []).filter((r) => r.bikeId !== bikeId);
@@ -1570,6 +1590,7 @@ export function WorkerProvider({ children }: { children: ReactNode }) {
       state.isOffline,
       state.load.faultBikes,
       state.load.normalBikes,
+      state.notFoundReports,
       state.routePlan,
       state.session?.active,
       state.uncertainRequests,

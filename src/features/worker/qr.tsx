@@ -121,12 +121,28 @@ export function QrTabScreen() {
     const fromManual = matchingStop.manualRecovery ? [matchingStop.manualRecovery.bikeId] : [];
     const fromReports = (matchingStop.linkedReports ?? []).map((r) => r.bikeId);
     const stationFaults = state.bikes
-      .filter((b) => b.locationType === 'station' && b.locationId === matchingStop.targetId && b.status === 'fault')
+      .filter(
+        (b) =>
+          b.locationType === 'station' &&
+          b.locationId === matchingStop.targetId &&
+          b.status === 'fault' &&
+          b.rentalStatus !== 'unrecovered',
+      )
       .map((b) => b.id);
-    return Array.from(new Set([...fromManual, ...fromReports, ...stationFaults])).filter(
-      (id) => !state.load.faultBikes.includes(id) && !state.load.normalBikes.includes(id),
+    const reportedIds = new Set(
+      state.notFoundReports.filter((r) => r.stopId === matchingStop.id).map((r) => r.bikeId),
     );
-  }, [matchingStop, state.bikes, state.load.faultBikes, state.load.normalBikes]);
+    const unrecoveredIds = new Set(
+      state.bikes.filter((b) => b.rentalStatus === 'unrecovered').map((b) => b.id),
+    );
+    return Array.from(new Set([...fromManual, ...fromReports, ...stationFaults])).filter(
+      (id) =>
+        !state.load.faultBikes.includes(id) &&
+        !state.load.normalBikes.includes(id) &&
+        !reportedIds.has(id) &&
+        !unrecoveredIds.has(id),
+    );
+  }, [matchingStop, state.bikes, state.load.faultBikes, state.load.normalBikes, state.notFoundReports]);
 
   const currentStopId = matchingStop?.id ?? '';
   const activeNotFoundDraft =

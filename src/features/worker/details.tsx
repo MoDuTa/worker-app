@@ -48,12 +48,28 @@ export function StationDetailScreen({ id }: { id?: string }) {
       .reverse()
       .find((s) => s.targetType === 'station' && s.targetId === station.id);
   const faultList = state.bikes.filter(
-    (b) => b.locationType === 'station' && b.locationId === station.id && b.status === 'fault',
+    (b) =>
+      b.locationType === 'station' &&
+      b.locationId === station.id &&
+      b.status === 'fault' &&
+      b.rentalStatus !== 'unrecovered',
   );
   const canSkip = !!stop && (stop.status === 'pending' || stop.status === 'arrived');
+  const reportedNotFoundIds = new Set(
+    stop ? state.notFoundReports.filter((r) => r.stopId === stop.id).map((r) => r.bikeId) : [],
+  );
+  const unrecoveredBikeIds = new Set(
+    state.bikes.filter((b) => b.rentalStatus === 'unrecovered').map((b) => b.id),
+  );
   const notFoundCandidates = Array.from(
     new Set([...(stop?.linkedReports ?? []).map((r) => r.bikeId), ...faultList.map((b) => b.id)]),
-  ).filter((bikeId) => !state.load.faultBikes.includes(bikeId) && !state.load.normalBikes.includes(bikeId));
+  ).filter(
+    (bikeId) =>
+      !state.load.faultBikes.includes(bikeId) &&
+      !state.load.normalBikes.includes(bikeId) &&
+      !reportedNotFoundIds.has(bikeId) &&
+      !unrecoveredBikeIds.has(bikeId),
+  );
   const canReportNotFound =
     !!state.session?.active && !!stop && isActiveStopStatus(stop.status) && notFoundCandidates.length > 0;
 
