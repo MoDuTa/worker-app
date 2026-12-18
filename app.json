@@ -1,38 +1,54 @@
 {
   "expo": {
-    "name": "worker-app",
+    "name": "모두타 기사",
     "slug": "worker-app",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/worker/moduta-github.png",
     "scheme": "workerapp",
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "light",
     "ios": {
-      "icon": "./assets/expo.icon",
+      "icon": "./assets/worker/moduta-github.png",
       "bundleIdentifier": "com.moduta.workerapp"
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#086454",
+        "foregroundImage": "./assets/worker/moduta-github.png"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.moduta.workerapp"
     },
     "web": {
       "output": "server",
-      "favicon": "./assets/images/favicon.png"
+      "favicon": "./assets/worker/moduta-github.png"
     },
     "plugins": [
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#086454",
+          "image": "./assets/worker/moduta-github.png",
+          "imageWidth": 144
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "자전거 QR 코드를 연속 스캔하려면 카메라 접근을 허용해 주세요.",
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": true
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "현재 위치와 대여소 도착 후보 확인, 추천 경로 안내를 위해 위치 접근을 허용해 주세요.",
+          "locationAlwaysAndWhenInUsePermission": false,
+          "locationAlwaysPermission": false,
+          "locationFullAccuracyPermission": false,
+          "motionUsagePermission": false
         }
       ]
     ],
